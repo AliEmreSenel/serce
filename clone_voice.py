@@ -35,7 +35,7 @@ REF_BANDS = 64
 REF_DIM = 96
 REF_SECONDS = 8.0
 MAX_AUDIO_SEC = 12.0
-DEFAULT_HF_REPO = "AliEmreSenel/serce"
+DEFAULT_HF_REPO = "aliemresenel/serce"
 
 
 def default_model_dir() -> Path:

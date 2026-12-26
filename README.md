@@ -6,7 +6,7 @@ A lightweight, CPU-first bilingual **Turkish–English** text-to-speech engine, 
 - **Bilingual ASR (`serce-asr.weights`, 20.7 MB)**: Distilled Conformer/transducer speech recognizer (16 kHz, 512-token BPE) for files, live microphone input, and HTTP uploads.
 - **Zero-shot Voice Cloning (`clone_voice.py`, 2.98 MB weights)**: Turns a few seconds of clean speech into a 124 KB `.bin` voice file usable directly by the C engine.
 - **OpenAI-compatible HTTP server (`serce serve`)**: Drop-in `/v1/audio/speech` and `/v1/audio/transcriptions` endpoints with streaming output.
-- **Automatic model download**: Fetches the latest model bundle directly from Hugging Face ([`AliEmreSenel/serce`](https://huggingface.co/AliEmreSenel/serce)) on first run.
+- **Automatic model download**: Fetches the latest model bundle directly from Hugging Face ([`aliemresenel/serce`](https://huggingface.co/aliemresenel/serce)) on first run.
 
 ## Quality & Speed
 
@@ -77,7 +77,7 @@ serce download --force             # re-download existing files
 Environment variables:
 
 - `SERCE_MODEL_DIR`: override the model cache directory (default: `$XDG_CACHE_HOME/serce/models` or `~/.cache/serce/models`).
-- `SERCE_HF_REPO`: override the Hugging Face repository (default: `AliEmreSenel/serce`).
+- `SERCE_HF_REPO`: override the Hugging Face repository (default: `aliemresenel/serce`).
 - `SERCE_NO_AUTO_DOWNLOAD=1`: disable automatic download when weights are missing.
 - `SERCE_MODEL` / `SERCE_ASR`: explicit path to `serce.weights` / `serce-asr.weights`.
 
@@ -157,6 +157,6 @@ serce say -v myvoice.bin "Hello from a custom voice." -o cloned.wav
 
 - **Inference engine & scripts**: [MIT License](./LICENSE).
 - **FFTW (GPLv2+)**: This source code is MIT-licensed, but building links against system `libfftw3f` (GPLv2+). Compiling from source for your own use is unaffected; distributing precompiled binaries linked against `libfftw3f` requires compliance with GPLv2+.
-- **Model weights & voices (`AliEmreSenel/serce`)**: [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). See [`NOTICE`](./NOTICE) for full dataset attributions, including CMUdict (BSD-2-Clause, shipped as `cmudict.LICENSE`).
+- **Model weights & voices (`aliemresenel/serce`)**: [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). See [`NOTICE`](./NOTICE) for full dataset attributions, including CMUdict (BSD-2-Clause, shipped as `cmudict.LICENSE`).
 - **Language router disclosure**: The embedded `lang.*` network was trained on Tatoeba (CC BY 2.0 FR), WMT16, OPUS-100 (mixed-license public parallel corpora), and code-switched transcripts.
 - **Voice cloning**: The four built-in voices derive from CC BY 4.0 speaker recordings. Only clone voices with the speaker's explicit consent and in compliance with applicable law.

@@ -3,7 +3,7 @@
 # Usage: scripts/download_model.sh [DIR] [--no-asr]
 set -eu
 
-REPO="${SERCE_HF_REPO:-AliEmreSenel/serce}"
+REPO="${SERCE_HF_REPO:-aliemresenel/serce}"
 BASE="${SERCE_HF_BASE_URL:-https://huggingface.co}"
 BASE="${BASE%/}"
 DIR="${1:-${SERCE_MODEL_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/serce/models}}"

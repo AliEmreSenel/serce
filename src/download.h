@@ -4,7 +4,7 @@
 
 #include <stddef.h>
 
-#define SERCE_DEFAULT_REPO "AliEmreSenel/serce"
+#define SERCE_DEFAULT_REPO "aliemresenel/serce"
 #define SERCE_DEFAULT_HF_BASE "https://huggingface.co"
 
 /* Writes the default model directory ($SERCE_MODEL_DIR, else $XDG_CACHE_HOME/serce/models,
