@@ -1,0 +1,25 @@
+THIRD-PARTY NOTICES AND DISCLAIMERS
+
+1. FFTW (libfftw3f) — GPLv2+
+   Serce links against system libfftw3f for FFT/STFT computation. Source code
+   in this repository is MIT-licensed; distributed compiled binaries linked
+   against libfftw3f are subject to GPLv2+.
+
+2. Model Weights & Voices — CC BY 4.0
+   Model files downloaded from Hugging Face (AliEmreSenel/serce) are licensed
+   under Creative Commons Attribution 4.0 International (CC BY 4.0). See the
+   model repository's NOTICE file for full dataset attributions.
+
+3. English Pronunciation Lexicon (CMUdict) — BSD 2-Clause
+   lexicon.tsv (distributed with the model weights) derives from the Carnegie
+   Mellon University Pronouncing Dictionary. Its BSD 2-Clause license ships as
+   cmudict.LICENSE alongside lexicon.tsv.
+
+4. Language Router Datasets
+   The embedded language router (lang.* tensors) was trained on Tatoeba
+   (CC BY 2.0 FR), WMT16, OPUS-100 (mixed-license public parallel corpora), and
+   code-switched transcripts.
+
+5. Responsible Voice Cloning
+   The four built-in voices derive from CC BY 4.0 speaker recordings. Only
+   clone voices with the speaker's explicit consent and for lawful purposes.

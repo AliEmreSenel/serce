@@ -1,0 +1,13 @@
+build/
+models/
+.venv/
+__pycache__/
+*.py[cod]
+*.wav
+*.mp3
+*.ogg
+*.opus
+*.flac
+*.weights
+*.pt
+*.bin

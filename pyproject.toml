@@ -1,0 +1,14 @@
+[project]
+name = "serce-voice-clone"
+version = "2.0.0"
+description = "Standalone voice cloning utility for the Serce speech engine"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "huggingface-hub>=0.25",
+    "numpy>=1.26",
+    "soundfile>=0.12",
+    "torch>=2.2",
+    "torchaudio>=2.2",
+]
