@@ -17,6 +17,7 @@ typedef struct {
     long created;        /* model timestamp for /v1/models */
     const char *api_key; /* NULL: no auth */
     const serce_asr *asr; /* NULL: no /v1/audio/transcriptions */
+    const char *cors;     /* origin whose web pages may call the API, or "*"; NULL: none */
 } serce_server_opts;
 
 /* Serves the OpenAI-compatible API until SIGINT/SIGTERM. Returns a process exit code. */

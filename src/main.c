@@ -23,14 +23,16 @@ static const char USAGE[] =
     "       serce listen [-a ASR] [-f FILE]\n"
     "         Listens on the microphone and writes each sentence as soon as it is said, until Ctrl-C;\n"
     "         on a terminal it shows the sentence so far while you speak. -f FILE: the same, on a file.\n"
-    "       serce serve [--host HOST] [--port PORT] [options]\n"
+    "       serce serve [--host HOST] [--port PORT] [--cors ORIGIN] [options]\n"
     "         OpenAI-compatible API on http://127.0.0.1:8880: POST /v1/audio/speech, GET /v1/models,\n"
     "         /v1/audio/voices, /health, and POST /v1/audio/transcriptions when recognizer weights\n"
     "         are found. With SERCE_API_KEY set, /v1/* needs 'Authorization: Bearer <key>'.\n"
+    "         --cors lets web pages from ORIGIN (http://localhost:3000, or '*' for any) call it.\n"
     "       serce voices [options]\n"
-    "       serce download [--repo OWNER/REPO] [--dir DIR] [--no-asr] [--force]\n"
+    "       serce download [--repo OWNER/REPO] [--dir DIR] [--fast] [--no-asr] [--force]\n"
     "         Downloads model files from Hugging Face (default: " SERCE_DEFAULT_REPO ").\n"
     "Options:\n"
+    "      --fast           the fast Turkish-only model instead of the bilingual one (over 10x faster, own voices)\n"
     "  -m, --model FILE     TTS weights ($SERCE_MODEL, else searches ./models, ., $SERCE_MODEL_DIR,\n"
     "                       ~/.cache/serce/models; auto-downloads from Hugging Face if missing)\n"
     "  -a, --asr FILE       ASR weights ($SERCE_ASR, else serce-asr.weights next to model or in cache)\n"
@@ -50,9 +52,9 @@ static const char USAGE[] =
     "      --force          re-download files even if they already exist\n";
 
 typedef struct {
-    const char *model, *voices, *voice, *file, *out, *format, *host, *asr, *repo, *dir;
+    const char *model, *voices, *voice, *file, *out, *format, *host, *asr, *repo, *dir, *cors;
     double speed, pitch_temp, rhythm_temp; /* temperatures: negative = model default */
-    int port, seeded, steady_switches, word_gap_ms, no_asr, force;
+    int port, seeded, steady_switches, word_gap_ms, no_asr, force, fast;
     size_t max_chars;
     uint64_t seed;
 } opts;
@@ -101,17 +103,20 @@ static int auto_download_allowed(void) {
     return !(env && (!strcmp(env, "1") || !strcasecmp(env, "true")));
 }
 
-static int find_existing_tts(char *buf, size_t len) {
+/* name: the weights' path inside a model directory. */
+static int find_existing_tts(const char *name, char *buf, size_t len) {
     const char *env_dir = getenv("SERCE_MODEL_DIR");
     if (env_dir && *env_dir) {
-        snprintf(buf, len, "%s/serce.weights", env_dir);
+        snprintf(buf, len, "%s/%s", env_dir, name);
         if (access(buf, R_OK) == 0) return 1;
     }
-    if (access("models/serce.weights", R_OK) == 0) return snprintf(buf, len, "models/serce.weights"), 1;
-    if (access("serce.weights", R_OK) == 0) return snprintf(buf, len, "serce.weights"), 1;
+    snprintf(buf, len, "models/%s", name);
+    if (access(buf, R_OK) == 0) return 1;
+    snprintf(buf, len, "%s", name);
+    if (access(buf, R_OK) == 0) return 1;
     char dir[4000];
-    if (serce_default_model_dir(dir, sizeof dir) && strlen(dir) + sizeof "/serce.weights" <= len) {
-        snprintf(buf, len, "%s/serce.weights", dir);
+    if (serce_default_model_dir(dir, sizeof dir) && strlen(dir) + strlen(name) + 2 <= len) {
+        snprintf(buf, len, "%s/%s", dir, name);
         if (access(buf, R_OK) == 0) return 1;
     }
     return 0;
@@ -235,14 +240,14 @@ int main(int argc, char **argv) {
         return fprintf(stderr, "unknown command '%s'\n\n%s", cmd, USAGE), 2;
     opts o = {.voice = "default", .host = "127.0.0.1", .speed = 1.0, .pitch_temp = -1, .rhythm_temp = -1,
               .port = 8880, .max_chars = SERCE_MAX_CHARS};
-    enum { O_HOST = 256, O_PORT, O_MAX, O_SEED, O_PTEMP, O_RTEMP, O_STEADY, O_WORD_GAP, O_REPO, O_DIR, O_NO_ASR, O_FORCE };
+    enum { O_HOST = 256, O_PORT, O_MAX, O_SEED, O_PTEMP, O_RTEMP, O_STEADY, O_WORD_GAP, O_REPO, O_DIR, O_NO_ASR, O_FORCE, O_CORS, O_FAST };
     static const struct option longs[] = {
         {"model", 1, 0, 'm'}, {"voices", 1, 0, 'd'},     {"voice", 1, 0, 'v'},   {"file", 1, 0, 'f'}, {"asr", 1, 0, 'a'},
         {"out", 1, 0, 'o'},   {"format", 1, 0, 'F'},     {"speed", 1, 0, 's'},   {"host", 1, 0, O_HOST},
         {"port", 1, 0, O_PORT}, {"max-chars", 1, 0, O_MAX}, {"seed", 1, 0, O_SEED}, {"help", 0, 0, 'h'},
         {"pitch-temp", 1, 0, O_PTEMP}, {"rhythm-temp", 1, 0, O_RTEMP}, {"steady-switches", 0, 0, O_STEADY},
         {"word-gap-ms", 1, 0, O_WORD_GAP}, {"repo", 1, 0, O_REPO}, {"dir", 1, 0, O_DIR},
-        {"no-asr", 0, 0, O_NO_ASR}, {"force", 0, 0, O_FORCE}, {0, 0, 0, 0}};
+        {"no-asr", 0, 0, O_NO_ASR}, {"force", 0, 0, O_FORCE}, {"cors", 1, 0, O_CORS}, {"fast", 0, 0, O_FAST}, {0, 0, 0, 0}};
     char *end;
     long num;
     for (int c; (c = getopt_long(argc - 1, argv + 1, "m:d:v:f:o:F:s:ha:", longs, NULL)) != -1;) {
@@ -256,6 +261,13 @@ int main(int argc, char **argv) {
         case 'F': o.format = optarg; break;
         case 's': o.speed = strtod(optarg, &end); if (end == optarg || *end || !(o.speed >= 0.25 && o.speed <= 4)) return fprintf(stderr, "--speed: 0.25 to 4\n"), 2; break;
         case O_HOST: o.host = optarg; break;
+        case O_CORS: { /* browsers compare origins exactly, so a path or trailing slash would never match */
+            const char *host = strstr(optarg, "://");
+            if (strcmp(optarg, "*") && (!host || !host[3] || strpbrk(host + 3, "/, \r\n")))
+                return fprintf(stderr, "--cors: '*' or one origin like http://localhost:3000 (no path or trailing slash)\n"), 2;
+            o.cors = optarg;
+            break;
+        }
         case O_PORT: num = strtol(optarg, &end, 10); if (end == optarg || *end || num < 1 || num > 65535) return fprintf(stderr, "--port: 1 to 65535\n"), 2; o.port = (int)num; break;
         case O_MAX: num = strtol(optarg, &end, 10); if (end == optarg || *end || num < 10 || num > 1000) return fprintf(stderr, "--max-chars: 10 to 1000\n"), 2; o.max_chars = (size_t)num; break;
         case O_SEED: if (*optarg < '0' || *optarg > '9') return fprintf(stderr, "--seed: a number\n"), 2; o.seed = strtoull(optarg, &end, 10), o.seeded = 1; if (end == optarg || *end) return fprintf(stderr, "--seed: a number\n"), 2; break;
@@ -271,10 +283,12 @@ int main(int argc, char **argv) {
         case O_DIR: o.dir = optarg; break;
         case O_NO_ASR: o.no_asr = 1; break;
         case O_FORCE: o.force = 1; break;
+        case O_FAST: o.fast = 1; break;
         case 'h': return fputs(USAGE, stdout), 0;
         default: return fputs(USAGE, stderr), 2;
         }
     }
+    if (o.fast && o.model) return fprintf(stderr, "give --fast or -m FILE, not both\n"), 2;
     int first_arg = optind + 1;
     if (strcmp(cmd, "say") && strcmp(cmd, "transcribe") && first_arg < argc) return fprintf(stderr, "%s takes no arguments\n", cmd), 2;
 
@@ -283,7 +297,7 @@ int main(int argc, char **argv) {
         const char *repo = o.repo ? o.repo : serce_default_hf_repo();
         const char *dir = o.dir ? o.dir : serce_default_model_dir(dir_buf, sizeof dir_buf);
         if (!dir) return fprintf(stderr, "cannot determine model directory\n"), 1;
-        if (serce_download_models(repo, dir, !o.no_asr, o.force, err, sizeof err) != 0)
+        if (serce_download_models(repo, dir, o.fast, !o.no_asr, o.force, err, sizeof err) != 0)
             return fprintf(stderr, "download failed: %s\n", err), 1;
         fprintf(stderr, "Models ready in %s\n", dir);
         return 0;
@@ -298,7 +312,7 @@ int main(int argc, char **argv) {
                 if (!auto_download_allowed() || !serce_default_model_dir(dir_buf, sizeof dir_buf))
                     return fprintf(stderr, "ASR weights not found; run 'serce download' or pass -a FILE\n"), 1;
                 fprintf(stderr, "Model not found locally; downloading from %s into %s...\n", serce_default_hf_repo(), dir_buf);
-                if (serce_download_models(serce_default_hf_repo(), dir_buf, 1, 0, err, sizeof err) != 0)
+                if (serce_download_models(serce_default_hf_repo(), dir_buf, o.fast, 1, 0, err, sizeof err) != 0)
                     return fprintf(stderr, "download failed: %s\n", err), 1;
                 snprintf(asr_buf, sizeof asr_buf, "%s/serce-asr.weights", dir_buf);
             }
@@ -339,15 +353,16 @@ int main(int argc, char **argv) {
     }
 
     const char *env_model = getenv("SERCE_MODEL");
-    const char *model_path = o.model ? o.model : (env_model && *env_model ? env_model : NULL);
+    const char *tts_name = o.fast ? SERCE_FAST_WEIGHTS : "serce.weights";
+    const char *model_path = o.model ? o.model : (!o.fast && env_model && *env_model ? env_model : NULL);
     if (!model_path) {
-        if (!find_existing_tts(model_buf, sizeof model_buf)) {
+        if (!find_existing_tts(tts_name, model_buf, sizeof model_buf)) {
             if (!auto_download_allowed() || !serce_default_model_dir(dir_buf, sizeof dir_buf))
                 return free(text), fprintf(stderr, "TTS weights not found; run 'serce download' or pass -m FILE\n"), 1;
             fprintf(stderr, "Model not found locally; downloading from %s into %s...\n", serce_default_hf_repo(), dir_buf);
-            if (serce_download_models(serce_default_hf_repo(), dir_buf, !strcmp(cmd, "serve"), 0, err, sizeof err) != 0)
+            if (serce_download_models(serce_default_hf_repo(), dir_buf, o.fast, !strcmp(cmd, "serve"), 0, err, sizeof err) != 0)
                 return free(text), fprintf(stderr, "download failed: %s\n", err), 1;
-            snprintf(model_buf, sizeof model_buf, "%s/serce.weights", dir_buf);
+            snprintf(model_buf, sizeof model_buf, "%s/%s", dir_buf, tts_name);
         }
         model_path = model_buf;
     }
@@ -376,7 +391,7 @@ int main(int argc, char **argv) {
             !(a = serce_asr_load(asr_path, err, sizeof err)))
             return serce_engine_close(e), fprintf(stderr, "%s\n", err), 1;
         serce_server_opts so = {e, o.host, o.port, o.max_chars, stat(model_path, &st) ? 0 : (long)st.st_mtime,
-                                key && *key ? key : NULL, a};
+                                key && *key ? key : NULL, a, o.cors};
         rc = serce_serve(&so);
         serce_asr_free(a);
     }

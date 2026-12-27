@@ -3,6 +3,7 @@
 A lightweight, CPU-first bilingual **Turkish–English** text-to-speech engine, speech recognizer, and zero-shot voice cloning runtime written in plain C11.
 
 - **Bilingual TTS (`serce.weights`, 12.7 MB)**: Turkish, English, and mid-sentence code-switching at 24 kHz with a Wavehax direct-mel vocoder (2.90M parameters total including the speaker encoder).
+- **Fast Turkish TTS (`serce --fast`, 7.6 MB)**: A Turkish-only model that runs at about 107× real time on one core.
 - **Bilingual ASR (`serce-asr.weights`, 20.7 MB)**: Distilled Conformer/transducer speech recognizer (16 kHz, 512-token BPE) for files, live microphone input, and HTTP uploads.
 - **Zero-shot Voice Cloning (`clone_voice.py`, 2.98 MB weights)**: Turns a few seconds of clean speech into a 124 KB `.bin` voice file usable directly by the C engine.
 - **OpenAI-compatible HTTP server (`serce serve`)**: Drop-in `/v1/audio/speech` and `/v1/audio/transcriptions` endpoints with streaming output.
@@ -20,7 +21,7 @@ Held-out v2 benchmarks (defaults: 8 Euler steps, guidance 1.6, sound temp 0.25, 
 
 ASR held-out FLEURS test WER (native C engine): **23.81% Turkish**, **37.79% English**.
 
-On a single core (`taskset -c 0`) of a Ryzen 5 5600H, bilingual TTS runs at **4.1×–4.9× real time** (`4.8×` on a 27 s paragraph).
+On a single core (`taskset -c 0`) of a Ryzen 5 5600H, bilingual TTS runs at **4.1×–4.9× real time** (`4.8×` on a 27 s paragraph). The fast Turkish model (`--fast`) runs at about **107× real time** on a 14 s paragraph.
 
 ## Build from Source
 
@@ -69,6 +70,7 @@ By default, `serce` automatically downloads the latest files listed in `manifest
 
 ```sh
 serce download                     # download TTS, built-in voices, and ASR
+serce download --fast              # the fast Turkish model instead of the bilingual one, and ASR
 serce download --no-asr            # skip serce-asr.weights
 serce download --dir ./models      # custom directory
 serce download --force             # re-download existing files
@@ -101,8 +103,23 @@ serce voices
 
 Built-in voices: `default` (`woman-1`), `woman-1`, `woman-2`, `woman-3`, `man-1`.
 
+#### Fast Turkish model
+
+Add `--fast` to `say`, `serve` or `voices` to use the Turkish-only model, downloaded on first use:
+
+```sh
+serce say --fast "Merhaba dünya. Bugün hava çok güzel!"
+serce serve --fast
+serce voices --fast
+```
+
+It has its own voices: `default` (`woman-1`), `woman-1` to `woman-6` and `man-1` to `man-5`. They are different speakers
+from the bilingual model's voices of the same names. Use the bilingual model for English or mixed text, and for
+cloned voices.
+
 Useful options:
 
+- `--fast`: the fast Turkish-only model.
 - `-v, --voice NAME`: built-in voice name or path to a `.bin` voice file.
 - `-s, --speed X`: playback speed (`0.25` to `4`, default `1.0`).
 - `-F, --format FMT`: `pcm`, `wav`, `mp3`, `opus`, `flac`.
@@ -125,7 +142,12 @@ serce listen -f recording.wav
 ```sh
 serce serve                         # http://127.0.0.1:8880 (--host 0.0.0.0 for LAN)
 SERCE_API_KEY=secret serce serve    # require Authorization: Bearer secret on /v1/*
+serce serve --cors http://localhost:3000   # let web pages from that origin call it ('*': any origin)
 ```
+
+Browsers block web pages from calling the server unless it was started with `--cors`. With `'*'` any site you visit can
+use it, so prefer your page's own origin or set an API key. The server speaks with the model it was started with; the
+request's `model` field is ignored.
 
 Endpoints: `POST /v1/audio/speech`, `POST /v1/audio/transcriptions`, `GET /v1/models`, `GET /v1/audio/voices`, `GET /health`.
 
@@ -159,4 +181,4 @@ serce say -v myvoice.bin "Hello from a custom voice." -o cloned.wav
 - **FFTW (GPLv2+)**: This source code is MIT-licensed, but building links against system `libfftw3f` (GPLv2+). Compiling from source for your own use is unaffected; distributing precompiled binaries linked against `libfftw3f` requires compliance with GPLv2+.
 - **Model weights & voices (`aliemresenel/serce`)**: [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). See [`NOTICE`](./NOTICE) for full dataset attributions, including CMUdict (BSD-2-Clause, shipped as `cmudict.LICENSE`).
 - **Language router disclosure**: The embedded `lang.*` network was trained on Tatoeba (CC BY 2.0 FR), WMT16, OPUS-100 (mixed-license public parallel corpora), and code-switched transcripts.
-- **Voice cloning**: The four built-in voices derive from CC BY 4.0 speaker recordings. Only clone voices with the speaker's explicit consent and in compliance with applicable law.
+- **Voice cloning**: The bilingual model's four built-in voices derive from CC BY 4.0 speaker recordings; see `NOTICE` for the fast model's. Only clone voices with the speaker's explicit consent and in compliance with applicable law.

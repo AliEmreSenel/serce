@@ -21,5 +21,6 @@ THIRD-PARTY NOTICES AND DISCLAIMERS
    code-switched transcripts.
 
 5. Responsible Voice Cloning
-   The four built-in voices derive from CC BY 4.0 speaker recordings. Only
-   clone voices with the speaker's explicit consent and for lawful purposes.
+   The bilingual model's four built-in voices derive from CC BY 4.0 speaker
+   recordings. The fast Turkish model's voices are speaker embeddings from its
+   training datasets (see the model repository's NOTICE file). Only clone voices with the speaker's explicit consent and for lawful purposes.

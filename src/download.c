@@ -213,7 +213,7 @@ int serce_download_file(const char *repo, const char *dir, const char *rel, int 
     return fetch_to(repo, dir, rel, force, 0, err, errlen);
 }
 
-int serce_download_models(const char *repo, const char *dir, int include_asr, int force, char *err, size_t errlen) {
+int serce_download_models(const char *repo, const char *dir, int fast, int include_asr, int force, char *err, size_t errlen) {
     if (!valid_repo(repo)) {
         snprintf(err, errlen, "invalid Hugging Face repo id '%s' (expected owner/name)", repo ? repo : "");
         return -1;
@@ -241,9 +241,14 @@ int serce_download_models(const char *repo, const char *dir, int include_asr, in
         snprintf(err, errlen, "invalid manifest.json from %s", repo);
         return -1;
     }
+    if (fast && !cJSON_IsArray(cJSON_GetObjectItemCaseSensitive(manifest, "fast"))) {
+        cJSON_Delete(manifest);
+        snprintf(err, errlen, "%s has no fast model", repo);
+        return -1;
+    }
     int rc = 0;
-    if (fetch_group(manifest, "tts", repo, dir, force, err, errlen) != 0 ||
-        fetch_group(manifest, "voices", repo, dir, force, err, errlen) != 0 ||
+    if (fetch_group(manifest, fast ? "fast" : "tts", repo, dir, force, err, errlen) != 0 ||
+        (!fast && fetch_group(manifest, "voices", repo, dir, force, err, errlen) != 0) ||
         (include_asr && fetch_group(manifest, "asr", repo, dir, force, err, errlen) != 0)) {
         rc = -1;
     }

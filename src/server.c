@@ -13,7 +13,10 @@
  * 25 MB of anything libsndfile reads: WAV, FLAC, Ogg Vorbis/Opus, MP3), response_format json|text|srt|vtt|
  * verbose_json; model, language, prompt and temperature are accepted and ignored (language is detected automatically).
  * Audio over 30 s is recognized in pieces cut at quiet moments, which become the srt/vtt cues and verbose_json
- * segments. Each connection has its own thread, so requests run in parallel on separate cores. */
+ * segments. Each connection has its own thread, so requests run in parallel on separate cores.
+ *
+ * OPTIONS is answered without the API key, which browsers never send on preflights. With opts.cors set, every response
+ * names that origin and OPTIONS allows the preflighted request, so web pages from that origin can call the API. */
 #include "app.h"
 
 #include <stdio.h>
@@ -50,6 +53,7 @@ typedef enum MHD_Result mhd_result;
 #define MAX_UPLOAD_SECONDS 3600         /* decoded at 16 kHz: 230 MB per request at most */
 #define MAX_INPUT 4096
 
+static const char *cors_origin; /* set before the server starts; NULL: no CORS headers */
 static sem_t synth_slots; /* one synthesis per core at a time; more requests wait their turn */
 
 static const char *OPENAI_VOICES[] = {"alloy", "ash",     "ballad", "coral", "echo",  "fable", "onyx",
@@ -158,6 +162,14 @@ static void stream_free(void *cls) {
 
 /* ---------------------------------------------------------------- responses */
 
+/* Every response goes out here: queues r and drops our reference to it. */
+static mhd_result respond(struct MHD_Connection *c, unsigned status, struct MHD_Response *r) {
+    if (cors_origin) MHD_add_response_header(r, "Access-Control-Allow-Origin", cors_origin);
+    const mhd_result rc = MHD_queue_response(c, status, r);
+    MHD_destroy_response(r);
+    return rc;
+}
+
 static mhd_result send_json(struct MHD_Connection *c, unsigned status, cJSON *j, const char *hname, const char *hval) {
     char *txt = cJSON_PrintUnformatted(j);
     cJSON_Delete(j);
@@ -166,9 +178,7 @@ static mhd_result send_json(struct MHD_Connection *c, unsigned status, cJSON *j,
     if (!r) return free(txt), MHD_NO;
     MHD_add_response_header(r, "Content-Type", "application/json");
     if (hname) MHD_add_response_header(r, hname, hval);
-    const mhd_result rc = MHD_queue_response(c, status, r);
-    MHD_destroy_response(r);
-    return rc;
+    return respond(c, status, r);
 }
 
 static mhd_result send_error(struct MHD_Connection *c, unsigned status, const char *msg, const char *param, const char *hname,
@@ -345,9 +355,7 @@ static mhd_result speech(struct MHD_Connection *c, const serce_server_opts *o, r
     if (!r) return stream_free(s), MHD_NO;
     MHD_add_response_header(r, "Content-Type", sse ? "text/event-stream; charset=utf-8" : mime);
     if (sse) MHD_add_response_header(r, "Cache-Control", "no-cache");
-    const mhd_result rc = MHD_queue_response(c, 200, r);
-    MHD_destroy_response(r);
-    return rc;
+    return respond(c, 200, r);
 bad:
     cJSON_Delete(j);
     return send_error(c, 400, msg, param, NULL, NULL);
@@ -464,9 +472,7 @@ static mhd_result transcriptions(struct MHD_Connection *c, const serce_server_op
     struct MHD_Response *r = MHD_create_response_from_buffer(out.len - 1, out.data, MHD_RESPMEM_MUST_FREE);
     if (!r) return free(out.data), MHD_NO;
     MHD_add_response_header(r, "Content-Type", mime);
-    const mhd_result rc = MHD_queue_response(c, 200, r);
-    MHD_destroy_response(r);
-    return rc;
+    return respond(c, 200, r);
 }
 
 static const struct { const char *path, *method; } ROUTES[] = {
@@ -481,6 +487,23 @@ static int route_of(const char *url) {
     return i;
 }
 
+/* OPTIONS: the path's methods, plus the preflight answer when CORS is on. Without --cors, browsers still refuse. */
+static mhd_result options(struct MHD_Connection *c, const char *url) {
+    const int i = route_of(url);
+    if (i == N_ROUTES && !cors_origin) return send_error(c, 404, "Unknown path.", NULL, NULL, NULL);
+    struct MHD_Response *r = MHD_create_response_from_buffer(0, "", MHD_RESPMEM_PERSISTENT);
+    if (!r) return MHD_NO;
+    if (i < N_ROUTES) MHD_add_response_header(r, "Allow", strcmp(ROUTES[i].method, "GET") ? "POST, OPTIONS" : "GET, OPTIONS");
+    if (cors_origin) {
+        MHD_add_response_header(r, "Access-Control-Allow-Methods", "GET, POST");
+        /* echoed, as '*' does not cover Authorization and the OpenAI SDK adds headers of its own */
+        const char *want = MHD_lookup_connection_value(c, MHD_HEADER_KIND, "Access-Control-Request-Headers");
+        if (want) MHD_add_response_header(r, "Access-Control-Allow-Headers", want);
+        MHD_add_response_header(r, "Access-Control-Max-Age", "600");
+    }
+    return respond(c, 204, r);
+}
+
 static mhd_result route(struct MHD_Connection *c, const serce_server_opts *o, const char *url, const char *method,
                         request_t *rq) {
     const int i = route_of(url);
@@ -492,7 +515,7 @@ static mhd_result route(struct MHD_Connection *c, const serce_server_opts *o, co
     if (i == 1) {
         cJSON_AddStringToObject(j, "object", "list");
         cJSON *m = cJSON_CreateObject();
-        cJSON_AddStringToObject(m, "id", serce_bilingual(o->engine->model) ? "serce" : MODEL_ID);
+        cJSON_AddStringToObject(m, "id", serce_bilingual(o->engine->model) ? MODEL_ID : MODEL_ID "-tr");
         cJSON_AddStringToObject(m, "object", "model");
         cJSON_AddNumberToObject(m, "created", (double)o->created);
         cJSON_AddStringToObject(m, "owned_by", "serce");
@@ -526,6 +549,7 @@ static mhd_result handle(void *cls, struct MHD_Connection *c, const char *url, c
     if (!rq) { /* headers arrived; the body (if any) comes in the next calls */
         if (!(rq = calloc(1, sizeof *rq))) return MHD_NO;
         *con_cls = rq;
+        if (!strcmp(method, "OPTIONS")) return options(c, url);
         if (o->api_key && strncmp(url, "/v1/", 4) == 0 && !authorized(c, o->api_key))
             return send_error(c, 401, "Missing or invalid API key. Send it as 'Authorization: Bearer <key>'.", NULL,
                               "WWW-Authenticate", "Bearer");
@@ -559,6 +583,7 @@ static void completed(void *cls, struct MHD_Connection *c, void **con_cls, enum 
 }
 
 int serce_serve(const serce_server_opts *o) {
+    cors_origin = o->cors;
     char port[16];
     snprintf(port, sizeof port, "%d", o->port);
     struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM, .ai_flags = AI_PASSIVE | AI_NUMERICSERV};
