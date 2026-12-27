@@ -69,12 +69,62 @@ static int keys_values(const linear_t *key, const linear_t *value, const float *
                 v[(h * n + j) * HD + d] = val[j * GEN_ATT + h * HD + d];
             }
     free(row);
+#ifdef SERCE_SCALAR_KERNEL
+    if (n > 1) {
+        for (int h = 0; h < HEADS; h++)
+            if (pack_w4_inplace(k + (size_t)h * HD * n, HD, n) != 0 ||
+                pack_w4_inplace(v + (size_t)h * n * HD, n, HD) != 0)
+                return -1;
+    }
+#endif
     return 0;
 }
 
 /* Queries (F x GEN_ATT) over them -> F x GEN_ATT. scores: n floats. */
 static void cross_attention(const float *q, const float *k, const float *v, int F, int n, float *out, float *scores) {
+    if (n == 1) {
+        for (int t = 0; t < F; t++) memcpy(out + (size_t)t * GEN_ATT, v, sizeof(float) * GEN_ATT);
+        return;
+    }
     const float scale = 1.0f / sqrtf((float)HD);
+#ifdef SERCE_SCALAR_KERNEL
+    enum { C_BLK = 40 };
+    float *S = malloc(sizeof(float) * C_BLK * (size_t)n);
+    if (S) {
+        float qh[C_BLK * HD], oh[C_BLK * HD];
+        for (int t0 = 0; t0 < F; t0 += C_BLK) {
+            const int rows = F - t0 < C_BLK ? F - t0 : C_BLK;
+            for (int h = 0; h < HEADS; h++) {
+                for (int r = 0; r < rows; r++)
+                    memcpy(qh + r * HD, q + (size_t)(t0 + r) * GEN_ATT + h * HD, sizeof(float) * HD);
+                linear_packed_zero(k + (size_t)h * HD * n, HD, 0, HD, n, qh, rows, S);
+                for (int r = 0; r < rows; r++) {
+                    float *sr = S + (size_t)r * n;
+                    float best = -INFINITY, sum = 0.0f;
+                    for (int j = 0; j < n; j++) best = best > sr[j] ? best : sr[j];
+                    for (int j = 0; j < n; j++) sum += (sr[j] = expf_nn((sr[j] - best) * scale));
+                    const float inv_sum = 1.0f / sum;
+                    for (int j = 0; j < n; j++) sr[j] *= inv_sum;
+                }
+                linear_packed_zero(v + (size_t)h * n * HD, n, 0, n, HD, S, rows, oh);
+                for (int r = 0; r < rows; r++)
+                    memcpy(out + (size_t)(t0 + r) * GEN_ATT + h * HD, oh + r * HD, sizeof(float) * HD);
+            }
+        }
+        free(S);
+        return;
+    }
+    for (int t = 0; t < F; t++)
+        for (int h = 0; h < HEADS; h++, q += HD, out += HD) {
+            float best = -INFINITY, sum = 0.0f;
+            linear_packed_zero(k + (size_t)h * HD * n, HD, 0, HD, n, q, 1, scores);
+            for (int j = 0; j < n; j++) best = best > scores[j] ? best : scores[j];
+            for (int j = 0; j < n; j++) sum += (scores[j] = expf_nn((scores[j] - best) * scale));
+            const float inv_sum = 1.0f / sum;
+            for (int j = 0; j < n; j++) scores[j] *= inv_sum;
+            linear_packed_zero(v + (size_t)h * n * HD, n, 0, n, HD, scores, 1, out);
+        }
+#else
     memset(out, 0, sizeof(float) * F * GEN_ATT);
     for (int t = 0; t < F; t++)
         for (int h = 0; h < HEADS; h++, q += HD, out += HD) {
@@ -84,9 +134,11 @@ static void cross_attention(const float *q, const float *k, const float *v, int 
             for (int j = 0; j < n; j++) best = best > scores[j] ? best : scores[j];
             for (int j = 0; j < n; j++) scores[j] = fast_expf((scores[j] - best) * scale);
             for (int j = 0; j < n; j++) sum += scores[j];
-            for (int j = 0; j < n; j++) scores[j] /= sum;
+            const float inv_sum = 1.0f / sum;
+            for (int j = 0; j < n; j++) scores[j] *= inv_sum;
             linear_add(v + (size_t)h * n * HD, n, HD, scores, 1, out);
         }
+#endif
 }
 
 /* MelFlow.forward: velocity of the normalized mels x (F x MEL) at time t. h, d, big: F x GEN, F x GEN, F x 3 GEN. */
@@ -101,7 +153,7 @@ static void velocity(const mel_flow_t *g, const float *x, float t, const given_t
     linear(&g->cond1, b, 1, low);
     linear(&g->cond2, low, 1, mod);
     for (int f = 0; f < F; f++) memcpy(h + (size_t)f * GEN, c->in + (c->rows > 1 ? (size_t)f * GEN : 0), sizeof(float) * GEN);
-    linear_add(g->inp.w, MEL, GEN, x, F, h);
+    linear_add_slice(&g->inp, 0, MEL, x, F, h);
     for (int i = 0; i < GEN_BLOCKS; i++) {
         const int l = i / 2;
         if (i % 2) {
@@ -123,8 +175,7 @@ static void velocity(const mel_flow_t *g, const float *x, float t, const given_t
         linear(&g->blk[i].pw1, d, F, big);
         gelu_fast(big, (size_t)F * 3 * GEN);
         linear(&g->blk[i].pw2, big, F, d);
-        for (int f = 0; f < F; f++)
-            for (int k = 0; k < GEN; k++) h[(size_t)f * GEN + k] += gate[k] * d[(size_t)f * GEN + k];
+        add_gated_rows(h, h, d, gate, F, GEN);
     }
     layer_norm(&g->norm, h, F, h);
     linear(&g->out, h, F, out);
@@ -143,8 +194,8 @@ int mel_flow_sample(const mel_flow_t *g, const float *lat, const float *dec, con
     linear(&g->spk, bn, 1, spk);
     linear(&g->spk, silent, 1, no_spk);
     for (int f = 0; f < F; f++) memcpy(in + (size_t)f * GEN, g->inp.b, sizeof(float) * GEN);
-    linear_add(g->inp.w + (size_t)MEL * GEN, LAT, GEN, lat, F, in);
-    linear_add(g->inp.w + (size_t)(MEL + LAT) * GEN, LAT, GEN, dec, F, in);
+    linear_add_slice(&g->inp, MEL, LAT, lat, F, in);
+    linear_add_slice(&g->inp, MEL + LAT, LAT, dec, F, in);
     given_t full = {.spk = spk, .in = in, .rows = F, .n_ref = n_ref}, none = {.spk = no_spk, .in = g->inp.b, .rows = 1, .n_ref = 1};
     for (int l = 0; l < GEN_LOOKS; l++) {
         float *p = kv + l * 2 * (tokens + GEN_ATT);
@@ -173,7 +224,14 @@ done:
 static void get_conv2(loader_t *L, conv2_t *c, const char *p, int kt, int kf, int in, int out) {
     char n[96];
     snprintf(n, sizeof n, "%s.w", p);
-    c->w = need4(L, n, 4, kt, kf, in, out);
+    float *w = need4(L, n, 4, kt, kf, in, out);
+#ifdef SERCE_SCALAR_KERNEL
+    if (!L->failed && w && pack_w4_inplace(w, kt * kf * in, out) != 0) {
+        snprintf(L->err, L->errlen, "out of memory");
+        L->failed = 1;
+    }
+#endif
+    c->w = w;
     snprintf(n, sizeof n, "%s.b", p);
     c->b = need(L, n, 1, out, 0, 0);
     c->kt = kt, c->kf = kf, c->in = in, c->out = out;
@@ -187,11 +245,32 @@ static void get_frame_norm(loader_t *L, frame_norm_t *x, const char *p, int ch) 
     x->b = need(L, n, 1, ch, 0, 0);
 }
 
+#ifdef SERCE_SCALAR_KERNEL
+static int pack_dw7_ch8_inplace(float *w, int ch) {
+    if (ch < 8 || (ch & 7) != 0) return 0;
+    float *tmp = malloc(sizeof(float) * 49 * (size_t)ch);
+    if (!tmp) return -1;
+    float *dst = tmp;
+    for (int c = 0; c < ch; c += 8)
+        for (int p = 0; p < 49; p++, dst += 8) memcpy(dst, w + (size_t)p * ch + c, 8 * sizeof(float));
+    memcpy(w, tmp, sizeof(float) * 49 * (size_t)ch);
+    free(tmp);
+    return 0;
+}
+#endif
+
 static void get_block(loader_t *L, ref_block_t *b, const char *prefix, const char *name, int ch) {
     char p[96];
 #define P(s) (snprintf(p, sizeof p, "%s.%s." s, prefix, name), p)
     b->ch = ch;
-    b->dw = need(L, P("dw"), 3, 7, 7, ch);
+    float *dw = need(L, P("dw"), 3, 7, 7, ch);
+#ifdef SERCE_SCALAR_KERNEL
+    if (!L->failed && dw && pack_dw7_ch8_inplace(dw, ch) != 0) {
+        snprintf(L->err, L->errlen, "out of memory");
+        L->failed = 1;
+    }
+#endif
+    b->dw = dw;
     b->gamma = need(L, P("gamma"), 1, ch, 0, 0);
     get_frame_norm(L, &b->norm, P("norm"), ch);
     get_linear(L, &b->up, P("up"), ch, 2 * ch);
@@ -259,17 +338,29 @@ static void conv2_frame(const conv2_t *c, const float *x, int T, int Fi, int t, 
             for (int df = 0; df < c->kf; df++) {
                 const int f0 = pad - df > 0 ? pad - df : 0;
                 const int f1 = Fi + pad - df < Fo ? Fi + pad - df : Fo;
-                if (f1 > f0)
+                if (f1 > f0) {
+#ifdef SERCE_SCALAR_KERNEL
+                    linear_packed_add(c->w, c->kt * c->kf * c->in, (dt * c->kf + df) * c->in, c->in, c->out,
+                                      x + ((size_t)s * Fi + f0 + df - pad) * c->in, f1 - f0, y + (size_t)f0 * c->out, NULL, 0);
+#else
                     linear_add(c->w + ((size_t)dt * c->kf + df) * c->in * c->out, c->in, c->out,
                                x + ((size_t)s * Fi + f0 + df - pad) * c->in, f1 - f0, y + (size_t)f0 * c->out);
+#endif
+                }
             }
             continue;
         }
         for (int f = 0; f < Fo; f++) {
             const int first = f * stride - pad, lo = first < 0 ? -first : 0, hi = first + c->kf > Fi ? Fi - first : c->kf;
-            if (hi > lo)
+            if (hi > lo) {
+#ifdef SERCE_SCALAR_KERNEL
+                linear_packed_add(c->w, c->kt * c->kf * c->in, (dt * c->kf + lo) * c->in, (hi - lo) * c->in, c->out,
+                                  x + ((size_t)s * Fi + first + lo) * c->in, 1, y + (size_t)f * c->out, NULL, 0);
+#else
                 linear_add(c->w + ((size_t)dt * c->kf + lo) * c->in * c->out, (hi - lo) * c->in, c->out,
                            x + ((size_t)s * Fi + first + lo) * c->in, 1, y + (size_t)f * c->out);
+#endif
+            }
         }
     }
 }
@@ -279,18 +370,62 @@ static void conv2_stride2_frame(const conv2_t *c, const float *x, int Fi, int t,
     const int row_in = c->kf * c->in;
     const float *xt = x + (size_t)t * Fi * c->in;
     for (int f = 0; f < Fo; f++) {
+#ifndef SERCE_SCALAR_KERNEL
         memcpy(y + (size_t)f * c->out, c->b, sizeof(float) * c->out);
+#endif
         float *dst = pack + (size_t)f * row_in;
         const int first = f * 2 - pad, lo = first < 0 ? -first : 0, hi = first + c->kf > Fi ? Fi - first : c->kf;
         if (lo > 0) memset(dst, 0, sizeof(float) * (size_t)lo * c->in);
         if (hi > lo) memcpy(dst + (size_t)lo * c->in, xt + (size_t)(first + lo) * c->in, sizeof(float) * (size_t)(hi - lo) * c->in);
         if (hi < c->kf) memset(dst + (size_t)hi * c->in, 0, sizeof(float) * (size_t)(c->kf - hi) * c->in);
     }
+#ifdef SERCE_SCALAR_KERNEL
+    linear_packed_add(c->w, row_in, 0, row_in, c->out, pack, Fo, y, c->b, 0);
+#else
     linear_add(c->w, row_in, c->out, pack, Fo, y);
+#endif
 }
 
 /* FrameNorm on one frame (F x ch), in place. */
 static void frame_norm(const frame_norm_t *n, float *x, int F, int ch) {
+#ifdef SERCE_SCALAR_KERNEL
+#if defined(__arm__) && defined(__ARM_FP) && !defined(__ARM_NEON) && !defined(__thumb__)
+    if (serce_vfp_vec && F >= 1 && ch >= 8 && (ch & 7) == 0 && ch <= 128) {
+        serce_frame_norm_vfpvec(x, F, ch, n->g, n->b);
+        return;
+    }
+#endif
+    const int N = F * ch;
+    const float inv_n = 1.0f / (float)N;
+    float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
+    int i = 0;
+    for (; i + 4 <= N; i += 4) m0 += x[i], m1 += x[i + 1], m2 += x[i + 2], m3 += x[i + 3];
+    for (; i < N; i++) m0 += x[i];
+    const float mean = ((m0 + m1) + (m2 + m3)) * inv_n;
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+    for (i = 0; i + 4 <= N; i += 4) {
+        const float d0 = x[i] - mean, d1 = x[i + 1] - mean, d2 = x[i + 2] - mean, d3 = x[i + 3] - mean;
+        v0 += d0 * d0, v1 += d1 * d1, v2 += d2 * d2, v3 += d3 * d3;
+    }
+    for (; i < N; i++) {
+        const float d = x[i] - mean;
+        v0 += d * d;
+    }
+    const float inv = 1.0f / sqrtf(((v0 + v1) + (v2 + v3)) * inv_n + 1e-6f);
+    if (ch <= 128) {
+        float g_eff[128];
+        for (int c = 0; c < ch; c++) g_eff[c] = inv * n->g[c];
+        for (int f = 0; f < F; f++) {
+            float *xf = x + (size_t)f * ch;
+            for (int c = 0; c < ch; c++) xf[c] = (xf[c] - mean) * g_eff[c] + n->b[c];
+        }
+    } else {
+        for (int f = 0; f < F; f++) {
+            float *xf = x + (size_t)f * ch;
+            for (int c = 0; c < ch; c++) xf[c] = (xf[c] - mean) * (inv * n->g[c]) + n->b[c];
+        }
+    }
+#else
     const int N = F * ch;
     v8 ms = {0};
     int i = 0;
@@ -321,9 +456,25 @@ static void frame_norm(const frame_norm_t *n, float *x, int F, int ch) {
         }
         for (; c < ch; c++) xf[c] = (xf[c] - mean) * (inv * n->g[c]) + n->b[c];
     }
+#endif
 }
 
-/* 7x7 depthwise pixel at (t, f) over [s0,s1) x [j0,j1), 32 channels at a time. */
+/* 7x7 depthwise pixel at (t, f) over [s0,s1) x [j0,j1), 32 channels at a time (without vectors: 8 packed channels). */
+#ifdef SERCE_SCALAR_KERNEL
+static inline void dw7_pixel_ch8(const float *wc, const float *x, int F, int ch, int t, int f, int c, int s0, int s1, int j0,
+                                 int j1, float *d) {
+    float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
+    for (int s = s0; s < s1; s++) {
+        const float *w = wc + (size_t)(s * 7 + j0) * 8;
+        const float *v = x + ((size_t)(t + s - 3) * F + f + j0 - 3) * ch + c;
+        for (int j = j0; j < j1; j++, w += 8, v += ch) {
+            a0 += w[0] * v[0], a1 += w[1] * v[1], a2 += w[2] * v[2], a3 += w[3] * v[3];
+            a4 += w[4] * v[4], a5 += w[5] * v[5], a6 += w[6] * v[6], a7 += w[7] * v[7];
+        }
+    }
+    memcpy(d + (size_t)f * ch + c, (float[8]){a0, a1, a2, a3, a4, a5, a6, a7}, 8 * sizeof(float));
+}
+#else
 static inline void dw7_pixel(const ref_block_t *b, const float *x, int F, int t, int f, int s0, int s1, int j0, int j1, float *d) {
     const int ch = b->ch;
     for (int c = 0; c < ch; c += 32) {
@@ -337,12 +488,37 @@ static inline void dw7_pixel(const ref_block_t *b, const float *x, int F, int t,
         memcpy(d + (size_t)f * ch + c, sum, sizeof sum);
     }
 }
+#endif
 
 /* One residual block: y = x + gamma * down(gelu(up(norm(dw(x))))). d, big: one frame of ch and 2 ch channels. */
 static void ref_block(const ref_block_t *b, const float *x, int T, int F, float *y, float *d, float *big) {
     const int ch = b->ch;
     for (int t = 0; t < T; t++) {
         const int s0 = t < 3 ? 3 - t : 0, s1 = T - t + 3 < 7 ? T - t + 3 : 7;
+#ifdef SERCE_SCALAR_KERNEL
+        for (int c = 0; c < ch; c += 8) {
+            const float *wc = b->dw + (size_t)(c / 8) * 49 * 8;
+            if (F >= 7) {
+                for (int f = 0; f < 3; f++) dw7_pixel_ch8(wc, x, F, ch, t, f, c, s0, s1, 3 - f, 7, d);
+#if defined(__arm__) && defined(__ARM_FP) && !defined(__ARM_NEON) && !defined(__thumb__)
+                if (serce_vfp_vec) {
+                    serce_dw7_strip_vfpvec(wc + (size_t)s0 * 7 * 8, x + (size_t)(t + s0 - 3) * F * ch + c, s1 - s0,
+                                           F - 6, ch * (int)sizeof(float), F * ch * (int)sizeof(float),
+                                           d + (size_t)3 * ch + c);
+                } else
+#endif
+                {
+                    for (int f = 3; f < F - 3; f++) dw7_pixel_ch8(wc, x, F, ch, t, f, c, s0, s1, 0, 7, d);
+                }
+                for (int f = F - 3; f < F; f++) dw7_pixel_ch8(wc, x, F, ch, t, f, c, s0, s1, 0, F - f + 3, d);
+            } else {
+                for (int f = 0; f < F; f++) {
+                    const int j0 = f < 3 ? 3 - f : 0, j1 = F - f + 3 < 7 ? F - f + 3 : 7;
+                    dw7_pixel_ch8(wc, x, F, ch, t, f, c, s0, s1, j0, j1, d);
+                }
+            }
+        }
+#else
         if (s0 == 0 && s1 == 7 && F >= 10) {
             for (int f = 0; f < 3; f++) dw7_pixel(b, x, F, t, f, 0, 7, 3 - f, 7, d);
             int f = 3;
@@ -371,14 +547,12 @@ static void ref_block(const ref_block_t *b, const float *x, int T, int F, float 
                 dw7_pixel(b, x, F, t, f, s0, s1, j0, j1, d);
             }
         }
+#endif
         frame_norm(&b->norm, d, F, ch);
         linear(&b->up, d, F, big);
         gelu_fast(big, (size_t)F * 2 * ch);
         linear(&b->down, big, F, d);
-        const float *xt = x + (size_t)t * F * ch;
-        float *yt = y + (size_t)t * F * ch;
-        for (int f = 0; f < F; f++)
-            for (int c = 0; c < ch; c++) yt[f * ch + c] = xt[f * ch + c] + b->gamma[c] * d[f * ch + c];
+        add_gated_rows(y + (size_t)t * F * ch, x + (size_t)t * F * ch, d, b->gamma, F, ch);
     }
 }
 
@@ -506,9 +680,11 @@ __attribute__((optimize("fp-contract=off"))) static float wavehax_f0(float o0) {
     return expf(4.1f + 2.3f * sigmoid(o0)) - 1.0f;
 }
 
+#ifndef SERCE_SCALAR_KERNEL
 static inline float wavehax_softplus(float x) {
     return x > 20.0f ? x : log1pf(expf(x));
 }
+#endif
 
 void wavehax_load(loader_t *L, wavehax_t *w) {
     if (L->failed || !has_tensor(L, "wh.inp.w")) return;
@@ -587,8 +763,7 @@ int wavehax_run(const wavehax_t *w, const float *mel, int F, uint64_t *rng, floa
         linear(&w->mel_blk[i].pw1, hd, F, hbig);
         gelu_all(hbig, (size_t)F * 2 * WH_MEL_DIM);
         linear(&w->mel_blk[i].pw2, hbig, F, hd);
-        for (int t = 0; t < F; t++)
-            for (int c = 0; c < WH_MEL_DIM; c++) h[(size_t)t * WH_MEL_DIM + c] += w->mel_blk[i].gamma[c] * hd[(size_t)t * WH_MEL_DIM + c];
+        add_gated_rows(h, h, hd, w->mel_blk[i].gamma, F, WH_MEL_DIM);
     }
     layer_norm(&w->mel_norm, h, F, h);
     linear(&w->f0_head, h, F, f0_out);
@@ -608,6 +783,8 @@ int wavehax_run(const wavehax_t *w, const float *mel, int F, uint64_t *rng, floa
         sn_phi[j] = (float)sin(phi) * inv;
     }
     const double scale = L > 1 ? (double)(F - 1) / (double)(L - 1) : 0.0;
+    const double inv_sr = 1.0 / (double)SERCE_SR;
+    const float f_lim = 0.48f * SERCE_SR;
     double cyc = 0.0;
     for (int s = 0; s < L; s++) {
         const double pos = scale * (double)s;
@@ -617,12 +794,18 @@ int wavehax_run(const wavehax_t *w, const float *mel, int F, uint64_t *rng, floa
         const float lam = (float)(pos - (double)i0);
         const float f = f0_hz[i0] * (1.0f - lam) + f0_hz[i1] * lam;
         const float u = uv[i0] * (1.0f - lam) + uv[i1] * lam;
-        cyc += (double)f / (double)SERCE_SR;
-        const float theta = (float)(2.0 * M_PI * (cyc - floor(cyc)));
+        cyc += (double)f * inv_sr;
+        if (cyc >= 1.0) cyc -= 1.0;
+        const float theta = (float)(2.0 * M_PI * cyc);
+#ifdef SERCE_SCALAR_KERNEL
+        float s1, c1;
+        sin_cos(theta, &s1, &c1);
+#else
         const float c1 = cosf(theta), s1 = sinf(theta);
+#endif
         float ck = c1, sk = s1, sum = 0.0f;
         for (int j = 0; j < WH_HARM; j++) {
-            if (f * (float)(j + 1) >= 0.48f * SERCE_SR) break;
+            if (f * (float)(j + 1) >= f_lim) break;
             sum += sk * cs_phi[j] + ck * sn_phi[j];
             const float nk = ck * c1 - sk * s1;
             sk = sk * c1 + ck * s1;
@@ -632,20 +815,25 @@ int wavehax_run(const wavehax_t *w, const float *mel, int F, uint64_t *rng, floa
         if (rng) noise[s] = 0.40f * gauss(rng);
     }
 
+    const float inv_unit = 1.0f / unit;
     for (int t = 0; t < F; t++) {
         float *it = in + (size_t)t * REF_BINS * WH_IN, *mt = mag + (size_t)t * REF_BINS, level = 0.0f;
         const float *mel_t = mel + (size_t)t * MEL, *map_t = maps + (size_t)t * WH_MAPS * WH_BANDS;
         for (int k = 0; k < REF_BINS; k++) {
             const float lm = tap(&w->mel_to_lin, mel_t, k) * w->prior_s[k] + w->prior_b[k];
+#ifdef SERCE_SCALAR_KERNEL
+            mt[k] = lm < -10.0f ? -10.0f : lm > 6.0f ? 6.0f : lm;
+#else
             mt[k] = fminf(fmaxf(lm, -10.0f), 6.0f);
+#endif
             level += mt[k];
         }
         level /= REF_BINS;
         stft_frame_plan(w->fwd, w->win, harm, L, t, frame, spec);
         for (int k = 0; k < REF_BINS; k++) {
             float *q = it + k * WH_IN;
-            q[0] = spec[k][0] / unit;
-            q[1] = spec[k][1] / unit;
+            q[0] = spec[k][0] * inv_unit;
+            q[1] = spec[k][1] * inv_unit;
             q[4] = (mt[k] - level) * 0.5f;
             q[5] = uv[t];
             q[6] = -1.0f + 2.0f * (float)k / (float)(REF_BINS - 1);
@@ -653,8 +841,8 @@ int wavehax_run(const wavehax_t *w, const float *mel, int F, uint64_t *rng, floa
         }
         stft_frame_plan(w->fwd, w->win, noise, L, t, frame, spec);
         for (int k = 0; k < REF_BINS; k++) {
-            it[k * WH_IN + 2] = spec[k][0] / unit;
-            it[k * WH_IN + 3] = spec[k][1] / unit;
+            it[k * WH_IN + 2] = spec[k][0] * inv_unit;
+            it[k * WH_IN + 3] = spec[k][1] * inv_unit;
         }
     }
 
@@ -684,17 +872,27 @@ int wavehax_run(const wavehax_t *w, const float *mel, int F, uint64_t *rng, floa
         conv2_frame(&w->out, x2, F, REF_BINS, t, 2, 1, REF_BINS, d);
         for (int k = 0; k < REF_BINS; k++) {
             const float *q = it + k * WH_IN, *c = d + k * 5;
+#ifdef SERCE_SCALAR_KERNEL
+            float gh = softplus_nn(c[2] + 0.5f);
+            if (gh > 8.0f) gh = 8.0f;
+            float gn = softplus_nn(c[3] + 0.5f - 1.5f * uv[t]);
+            if (gn > 8.0f) gn = 8.0f;
+            float lm = mt[k] + (4.0f * sigmoid_nn(c[4]) - 2.0f);
+            lm = lm < -10.0f ? -10.0f : lm > 6.0f ? 6.0f : lm;
+            const float m = expf_nn(lm) * (1.0f / REF_FFT);
+#else
             const float gh = fminf(wavehax_softplus(c[2] + 0.5f), 8.0f);
             const float gn = fminf(wavehax_softplus(c[3] + 0.5f - 1.5f * uv[t]), 8.0f);
             const float m = expf(fminf(fmaxf(mt[k] + 2.0f * tanhf(c[4] * 0.5f), -10.0f), 6.0f)) / REF_FFT;
+#endif
             spec[k][0] = m * (q[0] * gh + q[2] * gn + c[0]);
             spec[k][1] = m * (q[1] * gh + q[3] * gn + c[1]);
         }
         fftwf_execute_dft_c2r(w->inv, spec, frame);
-        for (int n = 0; n < REF_FFT; n++) {
-            const int s = t * SERCE_HOP - REF_FFT / 2 + n;
-            if (s >= 0 && s < L) wav[s] += frame[n] * w->win[n];
-        }
+        const int start = t * SERCE_HOP - REF_FFT / 2;
+        const int n0 = start < 0 ? -start : 0;
+        const int n1 = start + REF_FFT > L ? L - start : REF_FFT;
+        for (int n = n0; n < n1; n++) wav[start + n] += frame[n] * w->win[n];
     }
     rc = 0;
 done:

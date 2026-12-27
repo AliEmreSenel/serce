@@ -62,7 +62,9 @@ cd serce
 cmake -B build && cmake --build build -j$(nproc)
 ```
 
-When cross-compiling, pass `-DSERCE_NATIVE=OFF` to disable `-march=native`. Raspberry Pi real-time factor has not been benchmarked yet.
+When cross-compiling, pass `-DSERCE_NATIVE=OFF` to disable `-march=native`.
+
+On a 32-bit Pi 1 or Zero (armv6l, one core, no NEON) use the fast Turkish model, `--fast`: the bilingual model is far slower than real time there.
 
 ## Downloading Models
 

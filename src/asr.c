@@ -287,8 +287,7 @@ static void looped_step(const looped_t *b, int l, int heads, float *x, int lengt
     layer_norm(&b->norm1, x, T, s->h);
     linear(&b->qkv[l], s->h, T, s->qkv);
     const int w = past ? window_push(past->qkv, s->qkv, length, PRED_WINDOW, 3 * dim) : T;
-    rope(s->qkv, w, 3 * dim, dim, heads);
-    rope(s->qkv + dim, w, 3 * dim, dim, heads);
+    rope_qk(s->qkv, w, 3 * dim, dim, heads);
     attention(s->qkv, w, dim, heads, past ? PRED_WINDOW - 1 : WINDOW_HALF, past ? 0 : WINDOW_HALF, s->att, s->scores);
     linear(&b->proj[l], s->att + (w - T) * dim, T, s->tmp);
     add(x, s->tmp, n);
@@ -467,6 +466,7 @@ static int transducer(const serce_asr *a, const float *enc, int T, scratch_t *s,
 }
 
 char *serce_asr_recognize(const serce_asr *a, const float *pcm, size_t n, serce_asr_debug *dbg) {
+    fast_floats();
     if (n > MAX_SAMPLES || (n && !pcm)) return NULL;
     /* The language model can emit words on a completely silent piece of a long recording. */
     size_t first = 0;
