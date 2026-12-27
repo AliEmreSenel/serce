@@ -45,16 +45,12 @@
 #define TEMPO 0.93f /* mel_flow.py: drawn lengths come out 7% short of real speech */
 
 #ifdef SERCE_SCALAR_KERNEL
-float serce_gelu_table[GELU_END * GELU_STEPS + 1], serce_sin_table[SIN_STEPS * 5 / 4 + 1];
+float serce_sin_table[SIN_STEPS * 5 / 4 + 1];
 float serce_exp2_table[256][2], serce_sigmoid_table[SIG_END * SIG_STEPS + 1];
 float serce_softplus_table[(SP_HI - SP_LO) * SP_STEPS + 1];
 int serce_vfp_vec = 0;
 
 __attribute__((constructor)) static void fill_tables(void) {
-    for (int i = 0; i <= GELU_END * GELU_STEPS; i++) {
-        const double a = (double)i / GELU_STEPS;
-        serce_gelu_table[i] = (float)(0.5 * a * erfc(a * M_SQRT1_2));
-    }
     for (int i = 0; i <= SIN_STEPS * 5 / 4; i++) serce_sin_table[i] = (float)sin(2.0 * M_PI * i / SIN_STEPS);
     for (int i = 0; i < 256; i++) {
         const double v0 = exp2((double)i / 256.0), v1 = exp2((double)(i + 1) / 256.0);
@@ -393,23 +389,22 @@ __attribute__((noinline)) void serce_attn_av_vfpvec(const float *p, const float 
     }
 }
 
-/* ARM1176JZF-S VFPv2 short-vector (LEN=4, STRIDE=1) 7x7 depthwise strip kernel over f_cnt interior pixels, 8 channels.
- * w_s0 points to (s0, j=0) of (49, 8) packed weights. Caller must have RunFast active. */
-__attribute__((noinline)) void serce_dw7_strip_vfpvec(const float *w_s0, const float *x_base, int s_cnt, int f_cnt,
-                                                      int ch_bytes, int row_bytes, float *d_base) {
-    if (s_cnt <= 0 || f_cnt <= 0) return;
-    const int xskip = ch_bytes - 16;
+/* ARM1176JZF-S VFPv2 short-vector (LEN=4, STRIDE=1) 2-pixel sliding-window 7x7 depthwise strip kernel, 4 channels.
+ * w_s0 points to (s0, j=0) of (49, 4) packed weights. Caller must have RunFast active. */
+__attribute__((noinline)) void serce_dw7_strip2_vfpvec(const float *w_s0, const float *x_base, int s_cnt, int pair_cnt,
+                                                       int ch_bytes, int row_bytes, float *d_base) {
+    if (s_cnt <= 0 || pair_cnt <= 0) return;
     uint32_t saved = 0;
     const float *row_x, *xp, *wp;
-    int s, j;
+    int s;
     __asm__ __volatile__(
-        "mov        %[j], #0\n\t"
-        "vmov       s0, %[j]\n\t"
-        "vmrs       %[j], fpscr\n\t"
-        "str        %[j], %[saved]\n\t"
-        "bic        %[j], %[j], #0x00370000\n\t"
-        "orr        %[j], %[j], #0x00030000\n\t"
-        "vmsr       fpscr, %[j]\n\t"
+        "mov        %[s], #0\n\t"
+        "vmov       s0, %[s]\n\t"
+        "vmrs       %[s], fpscr\n\t"
+        "str        %[s], %[saved]\n\t"
+        "bic        %[s], %[s], #0x00370000\n\t"
+        "orr        %[s], %[s], #0x00030000\n\t"
+        "vmsr       fpscr, %[s]\n\t"
         "0:\n\t"
         "vmov.f32   s16, s0\n\t"
         "mov        %[row_x], %[x_base]\n\t"
@@ -418,39 +413,68 @@ __attribute__((noinline)) void serce_dw7_strip_vfpvec(const float *w_s0, const f
         "ldr        %[s], %[s_cnt]\n\t"
         "1:\n\t"
         "mov        %[xp], %[row_x]\n\t"
-        "vldmia.32  %[wp]!, {s8-s11}\n\t"
-        "vldmia.32  %[xp]!, {s24-s27}\n\t"
-        "mov        %[j], #6\n\t"
-        "2:\n\t"
-        "vmla.f32   s16, s8, s24\n\t"
-        "vldmia.32  %[wp]!, {s12-s15}\n\t"
-        "vldmia.32  %[xp], {s28-s31}\n\t"
-        "add        %[xp], %[xp], %[xskip]\n\t"
-        "vmla.f32   s20, s12, s28\n\t"
-        "vldmia.32  %[wp]!, {s8-s11}\n\t"
-        "vldmia.32  %[xp]!, {s24-s27}\n\t"
-        "subs       %[j], %[j], #1\n\t"
-        "bne        2b\n\t"
-        "vmla.f32   s16, s8, s24\n\t"
-        "vldmia.32  %[wp]!, {s12-s15}\n\t"
-        "vldmia.32  %[xp], {s28-s31}\n\t"
         "add        %[row_x], %[row_x], %[row_bytes]\n\t"
-        "vmla.f32   s20, s12, s28\n\t"
+        "pld        [%[row_x]]\n\t"
+        "vldmia.32  %[xp], {s24-s27}\n\t"
+        "add        %[xp], %[xp], %[ch_b]\n\t"
+        "vldmia.32  %[wp]!, {s8-s11}\n\t"
+        "vldmia.32  %[xp], {s28-s31}\n\t"
+        "add        %[xp], %[xp], %[ch_b]\n\t"
+        /* j = 0 */
+        "vmla.f32   s16, s8, s24\n\t"
+        "vldmia.32  %[wp]!, {s12-s15}\n\t"
+        "vmla.f32   s20, s8, s28\n\t"
+        "vldmia.32  %[xp], {s24-s27}\n\t"
+        "add        %[xp], %[xp], %[ch_b]\n\t"
+        /* j = 1 */
+        "vmla.f32   s16, s12, s28\n\t"
+        "vldmia.32  %[wp]!, {s8-s11}\n\t"
+        "vmla.f32   s20, s12, s24\n\t"
+        "vldmia.32  %[xp], {s28-s31}\n\t"
+        "add        %[xp], %[xp], %[ch_b]\n\t"
+        /* j = 2 */
+        "vmla.f32   s16, s8, s24\n\t"
+        "vldmia.32  %[wp]!, {s12-s15}\n\t"
+        "vmla.f32   s20, s8, s28\n\t"
+        "vldmia.32  %[xp], {s24-s27}\n\t"
+        "add        %[xp], %[xp], %[ch_b]\n\t"
+        /* j = 3 */
+        "vmla.f32   s16, s12, s28\n\t"
+        "vldmia.32  %[wp]!, {s8-s11}\n\t"
+        "vmla.f32   s20, s12, s24\n\t"
+        "vldmia.32  %[xp], {s28-s31}\n\t"
+        "add        %[xp], %[xp], %[ch_b]\n\t"
+        /* j = 4 */
+        "vmla.f32   s16, s8, s24\n\t"
+        "vldmia.32  %[wp]!, {s12-s15}\n\t"
+        "vmla.f32   s20, s8, s28\n\t"
+        "vldmia.32  %[xp], {s24-s27}\n\t"
+        "add        %[xp], %[xp], %[ch_b]\n\t"
+        /* j = 5 */
+        "vmla.f32   s16, s12, s28\n\t"
+        "vldmia.32  %[wp]!, {s8-s11}\n\t"
+        "vmla.f32   s20, s12, s24\n\t"
+        "vldmia.32  %[xp], {s28-s31}\n\t"
+        "pld        [%[xp], %[ch_b]]\n\t"
+        /* j = 6 */
+        "vmla.f32   s16, s8, s24\n\t"
+        "pld        [%[wp], #64]\n\t"
+        "vmla.f32   s20, s8, s28\n\t"
         "subs       %[s], %[s], #1\n\t"
         "bne        1b\n\t"
-        "ldr        %[j], %[ch_b]\n\t"
-        "add        %[x_base], %[x_base], %[j]\n\t"
-        "vstmia.32  %[d_base], {s16-s23}\n\t"
-        "add        %[d_base], %[d_base], %[j]\n\t"
-        "subs       %[f_cnt], %[f_cnt], #1\n\t"
+        "vstmia.32  %[d_base], {s16-s19}\n\t"
+        "add        %[d_base], %[d_base], %[ch_b]\n\t"
+        "vstmia.32  %[d_base], {s20-s23}\n\t"
+        "add        %[d_base], %[d_base], %[ch_b]\n\t"
+        "add        %[x_base], %[x_base], %[ch_b], lsl #1\n\t"
+        "subs       %[pair_cnt], %[pair_cnt], #1\n\t"
         "bne        0b\n\t"
-        "ldr        %[j], %[saved]\n\t"
-        "vmsr       fpscr, %[j]\n\t"
-        : [x_base] "+r"(x_base), [f_cnt] "+r"(f_cnt), [d_base] "+r"(d_base),
-          [row_x] "=&r"(row_x), [xp] "=&r"(xp), [wp] "=&r"(wp), [s] "=&r"(s), [j] "=&r"(j),
+        "ldr        %[s], %[saved]\n\t"
+        "vmsr       fpscr, %[s]\n\t"
+        : [x_base] "+r"(x_base), [pair_cnt] "+r"(pair_cnt), [d_base] "+r"(d_base),
+          [row_x] "=&r"(row_x), [xp] "=&r"(xp), [wp] "=&r"(wp), [s] "=&r"(s),
           [saved] "+m"(saved)
-        : [w_s0] "m"(w_s0), [s_cnt] "m"(s_cnt), [ch_b] "m"(ch_bytes),
-          [xskip] "r"(xskip), [row_bytes] "r"(row_bytes)
+        : [w_s0] "m"(w_s0), [s_cnt] "m"(s_cnt), [ch_b] "r"(ch_bytes), [row_bytes] "r"(row_bytes)
         : "cc", "memory",
           "d0", "d4", "d5", "d6", "d7", "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15"
     );
@@ -592,6 +616,184 @@ __attribute__((noinline)) void serce_add_gated_vfpvec(float *y, const float *x, 
         : [y] "+r"(y), [x] "+r"(x), [d] "+r"(d), [F] "+r"(F),
           [gp] "=&r"(gp), [c] "=&r"(c), [saved] "+m"(saved)
         : [g_ptr] "m"(g), [ch8_m] "m"(ch8), [rem] "r"(rem)
+        : "cc", "memory",
+          "d4", "d5", "d6", "d7", "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15"
+    );
+}
+
+/* ARM1176JZF-S VFPv2 short-vector (LEN=8, STRIDE=1) branchless GELU: ReLU(x) - t2 * Q_deg5(t2)^8 (max err 1.88e-6). */
+__attribute__((noinline)) void serce_gelu_vfpvec(float *x, size_t n) {
+    size_t n8 = n >> 3;
+    if (!n8) return;
+    static const float gc[8] = {
+        5.199999809e+00f,  /* s0: C */
+        5.000000000e-01f,  /* s1: 0.5 */
+        -5.521781986e-06f, /* s2: c5 */
+        1.119504959e-04f,  /* s3: c4 */
+        -1.314688998e-04f, /* s4: c3 */
+        -7.261062972e-03f, /* s5: c2 */
+        -4.196080938e-02f, /* s6: c1 */
+        8.409001231e-01f   /* s7: c0 */
+    };
+    const float *gcp = gc;
+    uint32_t saved = 0, tmp;
+    __asm__ __volatile__(
+        "vldmia.32  %[gc], {s0-s7}\n\t"
+        "vmrs       %[tmp], fpscr\n\t"
+        "str        %[tmp], %[saved]\n\t"
+        "bic        %[tmp], %[tmp], #0x00370000\n\t"
+        "orr        %[tmp], %[tmp], #0x00070000\n\t"
+        "vmsr       fpscr, %[tmp]\n\t"
+        "1:\n\t"
+        "vldmia.32  %[x], {s8-s15}\n\t"
+        "vabs.f32   s16, s8\n\t"
+        "pld        [%[x], #64]\n\t"
+        "vsub.f32   s24, s16, s0\n\t"
+        "vadd.f32   s8, s8, s16\n\t"
+        "vabs.f32   s24, s24\n\t"
+        "vadd.f32   s16, s16, s0\n\t"
+        "vmul.f32   s8, s8, s1\n\t"
+        "vsub.f32   s16, s16, s24\n\t"
+        "vstmia.32  %[x], {s8-s15}\n\t"
+        "vmov.f32   s24, s3\n\t"
+        "vmla.f32   s24, s16, s2\n\t"
+        "vmov.f32   s8, s4\n\t"
+        "vmla.f32   s8, s24, s16\n\t"
+        "vmov.f32   s24, s5\n\t"
+        "vmla.f32   s24, s8, s16\n\t"
+        "vmov.f32   s8, s6\n\t"
+        "vmla.f32   s8, s24, s16\n\t"
+        "vmov.f32   s24, s7\n\t"
+        "vmla.f32   s24, s8, s16\n\t"
+        "vmul.f32   s24, s24, s24\n\t"
+        "vldmia.32  %[x], {s8-s15}\n\t"
+        "vmul.f32   s24, s24, s24\n\t"
+        "vmul.f32   s24, s24, s24\n\t"
+        "vmls.f32   s8, s24, s16\n\t"
+        "subs       %[n8], %[n8], #1\n\t"
+        "vstmia.32  %[x]!, {s8-s15}\n\t"
+        "bne        1b\n\t"
+        "ldr        %[tmp], %[saved]\n\t"
+        "vmsr       fpscr, %[tmp]\n\t"
+        : [x] "+r"(x), [n8] "+r"(n8), [saved] "+m"(saved), [tmp] "=&r"(tmp)
+        : [gc] "r"(gcp)
+        : "cc", "memory",
+          "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7",
+          "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15"
+    );
+}
+
+/* Pure ARM integer 2-column burst transpose: packs 4 rows x n cols into n x 4. Safe without VFP vector mode. */
+__asm__(
+    ".text\n\t"
+    ".align 2\n\t"
+    ".global serce_pack_x4_arm\n\t"
+    ".type serce_pack_x4_arm, %function\n\t"
+    "serce_pack_x4_arm:\n\t"
+    "push {r4-r11, lr}\n\t"
+    "ldr lr, [sp, #36]\n\t"
+    "ldr r12, [sp, #40]\n\t"
+    "subs lr, lr, #2\n\t"
+    "blt 2f\n\t"
+    "1:\n\t"
+    "ldmia r0!, {r4, r5}\n\t"
+    "ldmia r1!, {r6, r7}\n\t"
+    "ldmia r2!, {r8, r9}\n\t"
+    "ldmia r3!, {r10, r11}\n\t"
+    "stmia r12!, {r4, r6, r8, r10}\n\t"
+    "stmia r12!, {r5, r7, r9, r11}\n\t"
+    "subs lr, lr, #2\n\t"
+    "bge 1b\n\t"
+    "2:\n\t"
+    "cmn lr, #1\n\t"
+    "bne 3f\n\t"
+    "ldr r4, [r0]\n\t"
+    "ldr r6, [r1]\n\t"
+    "ldr r8, [r2]\n\t"
+    "ldr r10, [r3]\n\t"
+    "stmia r12!, {r4, r6, r8, r10}\n\t"
+    "3:\n\t"
+    "pop {r4-r11, pc}\n\t"
+    ".size serce_pack_x4_arm, .-serce_pack_x4_arm\n\t"
+);
+
+/* ARM1176JZF-S VFPv2 short-vector (LEN=8, STRIDE=1): x[i] += y[i] for 8*(n>>3) elements. */
+__attribute__((noinline)) void serce_add_vfpvec(float *x, const float *y, size_t n) {
+    size_t n8 = n >> 3;
+    if (!n8) return;
+    uint32_t saved = 0, tmp;
+    __asm__ __volatile__(
+        "vmrs       %[tmp], fpscr\n\t"
+        "str        %[tmp], %[saved]\n\t"
+        "bic        %[tmp], %[tmp], #0x00370000\n\t"
+        "orr        %[tmp], %[tmp], #0x00070000\n\t"
+        "vmsr       fpscr, %[tmp]\n\t"
+        "1:\n\t"
+        "vldmia.32  %[x], {s16-s23}\n\t"
+        "vldmia.32  %[y]!, {s8-s15}\n\t"
+        "pld        [%[y], #64]\n\t"
+        "vadd.f32   s16, s16, s8\n\t"
+        "subs       %[n8], %[n8], #1\n\t"
+        "vstmia.32  %[x]!, {s16-s23}\n\t"
+        "bne        1b\n\t"
+        "ldr        %[tmp], %[saved]\n\t"
+        "vmsr       fpscr, %[tmp]\n\t"
+        : [x] "+r"(x), [y] "+r"(y), [n8] "+r"(n8), [saved] "+m"(saved), [tmp] "=&r"(tmp)
+        :
+        : "cc", "memory", "d4", "d5", "d6", "d7", "d8", "d9", "d10", "d11"
+    );
+}
+
+/* ARM1176JZF-S VFPv2 short-vector (LEN=8, STRIDE=1): dst[i] = a[i] * b[i] for 8*(n>>3) elements. */
+__attribute__((noinline)) void serce_mul_vfpvec(float *dst, const float *a, const float *b, int n) {
+    int n8 = n >> 3;
+    if (n8 <= 0) return;
+    uint32_t saved = 0, tmp;
+    __asm__ __volatile__(
+        "vmrs       %[tmp], fpscr\n\t"
+        "str        %[tmp], %[saved]\n\t"
+        "bic        %[tmp], %[tmp], #0x00370000\n\t"
+        "orr        %[tmp], %[tmp], #0x00070000\n\t"
+        "vmsr       fpscr, %[tmp]\n\t"
+        "1:\n\t"
+        "vldmia.32  %[a]!, {s8-s15}\n\t"
+        "vldmia.32  %[b]!, {s24-s31}\n\t"
+        "vmul.f32   s16, s8, s24\n\t"
+        "subs       %[n8], %[n8], #1\n\t"
+        "vstmia.32  %[dst]!, {s16-s23}\n\t"
+        "bne        1b\n\t"
+        "ldr        %[tmp], %[saved]\n\t"
+        "vmsr       fpscr, %[tmp]\n\t"
+        : [dst] "+r"(dst), [a] "+r"(a), [b] "+r"(b), [n8] "+r"(n8), [saved] "+m"(saved), [tmp] "=&r"(tmp)
+        :
+        : "cc", "memory",
+          "d4", "d5", "d6", "d7", "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15"
+    );
+}
+
+/* ARM1176JZF-S VFPv2 short-vector (LEN=8, STRIDE=1): dst[i] += a[i] * b[i] for 8*(n>>3) elements. */
+__attribute__((noinline)) void serce_fma_vfpvec(float *dst, const float *a, const float *b, int n) {
+    int n8 = n >> 3;
+    if (n8 <= 0) return;
+    uint32_t saved = 0, tmp;
+    __asm__ __volatile__(
+        "vmrs       %[tmp], fpscr\n\t"
+        "str        %[tmp], %[saved]\n\t"
+        "bic        %[tmp], %[tmp], #0x00370000\n\t"
+        "orr        %[tmp], %[tmp], #0x00070000\n\t"
+        "vmsr       fpscr, %[tmp]\n\t"
+        "1:\n\t"
+        "vldmia.32  %[dst], {s16-s23}\n\t"
+        "vldmia.32  %[a]!, {s8-s15}\n\t"
+        "vldmia.32  %[b]!, {s24-s31}\n\t"
+        "vmla.f32   s16, s8, s24\n\t"
+        "subs       %[n8], %[n8], #1\n\t"
+        "vstmia.32  %[dst]!, {s16-s23}\n\t"
+        "bne        1b\n\t"
+        "ldr        %[tmp], %[saved]\n\t"
+        "vmsr       fpscr, %[tmp]\n\t"
+        : [dst] "+r"(dst), [a] "+r"(a), [b] "+r"(b), [n8] "+r"(n8), [saved] "+m"(saved), [tmp] "=&r"(tmp)
+        :
         : "cc", "memory",
           "d4", "d5", "d6", "d7", "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15"
     );
@@ -887,9 +1089,20 @@ static void dec_loop(const serce_model *m, int l, const float *spk_bn, float *x,
     const size_t n = (size_t)F * DEC;
     float film[2 * DEC];
     linear(&m->dec_film[l], spk_bn, 1, film);
+#ifdef SERCE_SCALAR_KERNEL
+    float g_eff[DEC], b_eff[DEC];
+    for (int c = 0; c < DEC; c++) {
+        const float f = 1.0f + film[c];
+        g_eff[c] = m->dec_norm1.g[c] * f;
+        b_eff[c] = m->dec_norm1.b[c] * f + film[DEC + c];
+    }
+    const norm_t fused = {.g = g_eff, .b = b_eff, .dim = DEC};
+    layer_norm(&fused, x, F, s->h);
+#else
     layer_norm(&m->dec_norm1, x, F, s->h);
     for (int t = 0; t < F; t++)
         for (int c = 0; c < DEC; c++) s->h[t * DEC + c] = s->h[t * DEC + c] * (1.0f + film[c]) + film[DEC + c];
+#endif
     linear(&m->dec_qkv[l], s->h, F, s->qkv);
     rope_qk(s->qkv, F, 3 * DEC, DEC, HEADS);
     attention(s->qkv, F, DEC, HEADS, WINDOW_HALF, WINDOW_HALF, s->att, s->scores);
@@ -1116,7 +1329,12 @@ int serce_vocode(const serce_model *m, const float *o, int F, uint64_t *rng, flo
     float log_env[BATCH][N_ENV];
     for (int t = 0; t < F; t++) {
         const float *ot = o + (size_t)t * VOC_OUT;
-        for (int n = 0; n < N_FFT; n++) frame[n] = src[(size_t)t * SERCE_HOP + n] * m->win_analysis[n];
+#if defined(SERCE_SCALAR_KERNEL) && defined(__arm__) && defined(__ARM_FP) && !defined(__ARM_NEON) && !defined(__thumb__)
+        if (serce_vfp_vec)
+            serce_mul_vfpvec(frame, src + (size_t)t * SERCE_HOP, m->win_analysis, N_FFT);
+        else
+#endif
+            for (int n = 0; n < N_FFT; n++) frame[n] = src[(size_t)t * SERCE_HOP + n] * m->win_analysis[n];
         fftwf_execute_dft_r2c(m->fwd, frame, spec);
         if (t % BATCH == 0) {
             const int rows = F - t < BATCH ? F - t : BATCH;
@@ -1146,9 +1364,9 @@ int serce_vocode(const serce_model *m, const float *o, int F, uint64_t *rng, flo
             float n_re = 1.0f, n_im = 0.0f;
             if (rng) {
 #ifdef SERCE_SCALAR_KERNEL
-                const float p = rand01(rng) * (float)SIN_STEPS;
-                const int ki = (int)p;
-                const float r = p - (float)ki, *tb = serce_sin_table + ki;
+                const uint32_t u = rand24(rng);
+                const int ki = (int)(u >> 14);
+                const float r = (float)(u & 16383u) * (1.0f / 16384.0f), *tb = serce_sin_table + ki;
                 n_im = tb[0] + r * (tb[1] - tb[0]);
                 n_re = tb[SIN_STEPS / 4] + r * (tb[SIN_STEPS / 4 + 1] - tb[SIN_STEPS / 4]);
 #else
@@ -1163,7 +1381,14 @@ int serce_vocode(const serce_model *m, const float *o, int F, uint64_t *rng, flo
         const int start = t * SERCE_HOP - N_FFT / 2;
         const int n0 = start < 0 ? -start : 0;
         const int n1 = start + N_FFT > n_out ? n_out - start : N_FFT;
-        for (int n = n0; n < n1; n++) wav[start + n] += frame[n] * m->win_synthesis[n];
+        int n = n0;
+#if defined(SERCE_SCALAR_KERNEL) && defined(__arm__) && defined(__ARM_FP) && !defined(__ARM_NEON) && !defined(__thumb__)
+        if (serce_vfp_vec && n1 - n0 >= 8) {
+            serce_fma_vfpvec(wav + start + n0, frame + n0, m->win_synthesis + n0, n1 - n0);
+            n = n0 + ((n1 - n0) & ~7);
+        }
+#endif
+        for (; n < n1; n++) wav[start + n] += frame[n] * m->win_synthesis[n];
     }
 #ifdef SERCE_SCALAR_KERNEL
     free(phis);

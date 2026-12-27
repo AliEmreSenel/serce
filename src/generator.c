@@ -246,13 +246,13 @@ static void get_frame_norm(loader_t *L, frame_norm_t *x, const char *p, int ch) 
 }
 
 #ifdef SERCE_SCALAR_KERNEL
-static int pack_dw7_ch8_inplace(float *w, int ch) {
-    if (ch < 8 || (ch & 7) != 0) return 0;
+static int pack_dw7_ch4_inplace(float *w, int ch) {
+    if (ch < 4 || (ch & 3) != 0) return 0;
     float *tmp = malloc(sizeof(float) * 49 * (size_t)ch);
     if (!tmp) return -1;
     float *dst = tmp;
-    for (int c = 0; c < ch; c += 8)
-        for (int p = 0; p < 49; p++, dst += 8) memcpy(dst, w + (size_t)p * ch + c, 8 * sizeof(float));
+    for (int c = 0; c < ch; c += 4)
+        for (int p = 0; p < 49; p++, dst += 4) memcpy(dst, w + (size_t)p * ch + c, 4 * sizeof(float));
     memcpy(w, tmp, sizeof(float) * 49 * (size_t)ch);
     free(tmp);
     return 0;
@@ -265,7 +265,7 @@ static void get_block(loader_t *L, ref_block_t *b, const char *prefix, const cha
     b->ch = ch;
     float *dw = need(L, P("dw"), 3, 7, 7, ch);
 #ifdef SERCE_SCALAR_KERNEL
-    if (!L->failed && dw && pack_dw7_ch8_inplace(dw, ch) != 0) {
+    if (!L->failed && dw && pack_dw7_ch4_inplace(dw, ch) != 0) {
         snprintf(L->err, L->errlen, "out of memory");
         L->failed = 1;
     }
@@ -459,20 +459,19 @@ static void frame_norm(const frame_norm_t *n, float *x, int F, int ch) {
 #endif
 }
 
-/* 7x7 depthwise pixel at (t, f) over [s0,s1) x [j0,j1), 32 channels at a time (without vectors: 8 packed channels). */
+/* 7x7 depthwise pixel at (t, f) over [s0,s1) x [j0,j1), 32 channels at a time (without vectors: 4 packed channels). */
 #ifdef SERCE_SCALAR_KERNEL
-static inline void dw7_pixel_ch8(const float *wc, const float *x, int F, int ch, int t, int f, int c, int s0, int s1, int j0,
+static inline void dw7_pixel_ch4(const float *wc, const float *x, int F, int ch, int t, int f, int c, int s0, int s1, int j0,
                                  int j1, float *d) {
-    float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
+    float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
     for (int s = s0; s < s1; s++) {
-        const float *w = wc + (size_t)(s * 7 + j0) * 8;
+        const float *w = wc + (size_t)(s * 7 + j0) * 4;
         const float *v = x + ((size_t)(t + s - 3) * F + f + j0 - 3) * ch + c;
-        for (int j = j0; j < j1; j++, w += 8, v += ch) {
+        for (int j = j0; j < j1; j++, w += 4, v += ch) {
             a0 += w[0] * v[0], a1 += w[1] * v[1], a2 += w[2] * v[2], a3 += w[3] * v[3];
-            a4 += w[4] * v[4], a5 += w[5] * v[5], a6 += w[6] * v[6], a7 += w[7] * v[7];
         }
     }
-    memcpy(d + (size_t)f * ch + c, (float[8]){a0, a1, a2, a3, a4, a5, a6, a7}, 8 * sizeof(float));
+    memcpy(d + (size_t)f * ch + c, (float[4]){a0, a1, a2, a3}, 4 * sizeof(float));
 }
 #else
 static inline void dw7_pixel(const ref_block_t *b, const float *x, int F, int t, int f, int s0, int s1, int j0, int j1, float *d) {
@@ -497,24 +496,45 @@ static void ref_block(const ref_block_t *b, const float *x, int T, int F, float 
         const int s0 = t < 3 ? 3 - t : 0, s1 = T - t + 3 < 7 ? T - t + 3 : 7;
 #ifdef SERCE_SCALAR_KERNEL
         for (int c = 0; c < ch; c += 8) {
-            const float *wc = b->dw + (size_t)(c / 8) * 49 * 8;
             if (F >= 7) {
-                for (int f = 0; f < 3; f++) dw7_pixel_ch8(wc, x, F, ch, t, f, c, s0, s1, 3 - f, 7, d);
-#if defined(__arm__) && defined(__ARM_FP) && !defined(__ARM_NEON) && !defined(__thumb__)
-                if (serce_vfp_vec) {
-                    serce_dw7_strip_vfpvec(wc + (size_t)s0 * 7 * 8, x + (size_t)(t + s0 - 3) * F * ch + c, s1 - s0,
-                                           F - 6, ch * (int)sizeof(float), F * ch * (int)sizeof(float),
-                                           d + (size_t)3 * ch + c);
-                } else
-#endif
-                {
-                    for (int f = 3; f < F - 3; f++) dw7_pixel_ch8(wc, x, F, ch, t, f, c, s0, s1, 0, 7, d);
+                for (int sub = 0; sub < 8 && c + sub < ch; sub += 4) {
+                    const int cc = c + sub;
+                    const float *wc = b->dw + (size_t)(cc / 4) * 49 * 4;
+                    for (int f = 0; f < 3; f++) dw7_pixel_ch4(wc, x, F, ch, t, f, cc, s0, s1, 3 - f, 7, d);
                 }
-                for (int f = F - 3; f < F; f++) dw7_pixel_ch8(wc, x, F, ch, t, f, c, s0, s1, 0, F - f + 3, d);
+                for (int f0 = 3; f0 < F - 3; f0 += 32) {
+                    const int fn = (F - 3) - f0 < 32 ? (F - 3) - f0 : 32;
+                    for (int sub = 0; sub < 8 && c + sub < ch; sub += 4) {
+                        const int cc = c + sub;
+                        const float *wc = b->dw + (size_t)(cc / 4) * 49 * 4;
+#if defined(__arm__) && defined(__ARM_FP) && !defined(__ARM_NEON) && !defined(__thumb__)
+                        const int pairs = fn >> 1;
+                        if (serce_vfp_vec && pairs > 0) {
+                            serce_dw7_strip2_vfpvec(wc + (size_t)s0 * 7 * 4,
+                                                    x + ((size_t)(t + s0 - 3) * F + (f0 - 3)) * ch + cc, s1 - s0, pairs,
+                                                    ch * (int)sizeof(float), F * ch * (int)sizeof(float),
+                                                    d + (size_t)f0 * ch + cc);
+                            if (fn & 1) dw7_pixel_ch4(wc, x, F, ch, t, f0 + fn - 1, cc, s0, s1, 0, 7, d);
+                        } else
+#endif
+                        {
+                            for (int f = f0; f < f0 + fn; f++) dw7_pixel_ch4(wc, x, F, ch, t, f, cc, s0, s1, 0, 7, d);
+                        }
+                    }
+                }
+                for (int sub = 0; sub < 8 && c + sub < ch; sub += 4) {
+                    const int cc = c + sub;
+                    const float *wc = b->dw + (size_t)(cc / 4) * 49 * 4;
+                    for (int f = F - 3; f < F; f++) dw7_pixel_ch4(wc, x, F, ch, t, f, cc, s0, s1, 0, F - f + 3, d);
+                }
             } else {
-                for (int f = 0; f < F; f++) {
-                    const int j0 = f < 3 ? 3 - f : 0, j1 = F - f + 3 < 7 ? F - f + 3 : 7;
-                    dw7_pixel_ch8(wc, x, F, ch, t, f, c, s0, s1, j0, j1, d);
+                for (int sub = 0; sub < 8 && c + sub < ch; sub += 4) {
+                    const int cc = c + sub;
+                    const float *wc = b->dw + (size_t)(cc / 4) * 49 * 4;
+                    for (int f = 0; f < F; f++) {
+                        const int j0 = f < 3 ? 3 - f : 0, j1 = F - f + 3 < 7 ? F - f + 3 : 7;
+                        dw7_pixel_ch4(wc, x, F, ch, t, f, cc, s0, s1, j0, j1, d);
+                    }
                 }
             }
         }
@@ -892,7 +912,14 @@ int wavehax_run(const wavehax_t *w, const float *mel, int F, uint64_t *rng, floa
         const int start = t * SERCE_HOP - REF_FFT / 2;
         const int n0 = start < 0 ? -start : 0;
         const int n1 = start + REF_FFT > L ? L - start : REF_FFT;
-        for (int n = n0; n < n1; n++) wav[start + n] += frame[n] * w->win[n];
+        int n = n0;
+#if defined(SERCE_SCALAR_KERNEL) && defined(__arm__) && defined(__ARM_FP) && !defined(__ARM_NEON) && !defined(__thumb__)
+        if (serce_vfp_vec && n1 - n0 >= 8) {
+            serce_fma_vfpvec(wav + start + n0, frame + n0, w->win + n0, n1 - n0);
+            n = n0 + ((n1 - n0) & ~7);
+        }
+#endif
+        for (; n < n1; n++) wav[start + n] += frame[n] * w->win[n];
     }
     rc = 0;
 done:

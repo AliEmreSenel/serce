@@ -236,10 +236,15 @@ void serce_mul_panel_4x4_vfpvec(const float *restrict xp, const float *restrict 
 void serce_dwconv_row_vfpvec(const float *b, const float *w, const float *x, int K, int C, int x_stride_bytes, float *y);
 void serce_norm_vfpvec(const float *x, int T, int dim, const float *g, const float *b, float *y);
 void serce_attn_av_vfpvec(const float *p, const float *v, int v_stride_bytes, int n, int hd, float *out);
-void serce_dw7_strip_vfpvec(const float *w_s0, const float *x_base, int s_cnt, int f_cnt, int ch_bytes,
-                            int row_bytes, float *d_base);
+void serce_dw7_strip2_vfpvec(const float *w_s0, const float *x_base, int s_cnt, int pair_cnt, int ch_bytes,
+                             int row_bytes, float *d_base);
 void serce_frame_norm_vfpvec(float *x, int F, int ch, const float *g, const float *b);
 void serce_add_gated_vfpvec(float *y, const float *x, const float *d, const float *g, int F, int ch);
+void serce_gelu_vfpvec(float *x, size_t n);
+void serce_pack_x4_arm(const float *x0, const float *x1, const float *x2, const float *x3, int n, float *dst);
+void serce_add_vfpvec(float *x, const float *y, size_t n);
+void serce_mul_vfpvec(float *dst, const float *a, const float *b, int n);
+void serce_fma_vfpvec(float *dst, const float *a, const float *b, int n);
 #endif
 
 /* y[4*g..4*g+3][0..3] = (init ? init : y) + xp[g] * w for `groups` 4-row panels and 4 packed output columns. */
@@ -335,12 +340,17 @@ static inline void linear_packed_add(const float *restrict w, int w_in, int w_i0
             for (int g = 0; g < full_g; g++) {
                 const float *x0 = x + (size_t)(t0 + g * 4) * in + i0;
                 const float *x1 = x0 + in, *x2 = x1 + in, *x3 = x2 + in;
+#if defined(__arm__) && defined(__ARM_FP) && !defined(__ARM_NEON) && !defined(__thumb__)
+                serce_pack_x4_arm(x0, x1, x2, x3, n, dst);
+                dst += (size_t)n * 4;
+#else
                 for (int i = 0; i < n; i++, dst += 4) {
                     dst[0] = x0[i];
                     dst[1] = x1[i];
                     dst[2] = x2[i];
                     dst[3] = x3[i];
                 }
+#endif
             }
             if (rem_r > 0) {
                 const float *xr = x + (size_t)(t0 + full_g * 4) * in + i0;
@@ -425,12 +435,17 @@ static inline void linear_add(const float *restrict w, int in, int out, const fl
             for (int g = 0; g < full_g; g++) {
                 const float *x0 = x + (size_t)(t0 + g * 4) * in + i0;
                 const float *x1 = x0 + in, *x2 = x1 + in, *x3 = x2 + in;
+#if defined(__arm__) && defined(__ARM_FP) && !defined(__ARM_NEON) && !defined(__thumb__)
+                serce_pack_x4_arm(x0, x1, x2, x3, n, dst);
+                dst += (size_t)n * 4;
+#else
                 for (int i = 0; i < n; i++, dst += 4) {
                     dst[0] = x0[i];
                     dst[1] = x1[i];
                     dst[2] = x2[i];
                     dst[3] = x3[i];
                 }
+#endif
             }
             if (rem_r > 0) {
                 const float *xr = x + (size_t)(t0 + full_g * 4) * in + i0;
@@ -588,57 +603,39 @@ static inline float fast_expf(float x) {
 
 #ifdef SERCE_SCALAR_KERNEL
 /* Tables read with linear interpolation (filled in model.c), several times cheaper than libm on a CPU without vectors. */
-#define GELU_STEPS 256 /* per unit */
-#define GELU_END 6
 #define SIN_STEPS 1024 /* per turn */
 #define SIG_STEPS 64   /* per unit */
 #define SIG_END 12
 #define SP_LO (-8)
 #define SP_HI 12
 #define SP_STEPS 32
-extern float serce_gelu_table[GELU_END * GELU_STEPS + 1]; /* a (1 - Phi(a)) */
 extern float serce_sin_table[SIN_STEPS * 5 / 4 + 1];      /* a quarter more, for the cosine */
 extern float serce_exp2_table[256][2];                    /* base, delta for 2^(i/256) */
 extern float serce_sigmoid_table[SIG_END * SIG_STEPS + 1];
 extern float serce_softplus_table[(SP_HI - SP_LO) * SP_STEPS + 1];
 
-static inline void gelu_all(float *x, size_t n) { /* within 2e-6; 4-way unrolled to hide VFP11 latencies */
+static inline void gelu_all(float *x, size_t n) { /* within 2e-6; branchless ReLU(x) - t2 * Q(t2)^8 */
     size_t i = 0;
-    for (; i + 4 <= n; i += 4) {
-        const float x0 = x[i], x1 = x[i + 1], x2 = x[i + 2], x3 = x[i + 3];
-        const float a0 = fabsf(x0), a1 = fabsf(x1), a2 = fabsf(x2), a3 = fabsf(x3);
-        const float p0 = a0 * GELU_STEPS, p1 = a1 * GELU_STEPS, p2 = a2 * GELU_STEPS, p3 = a3 * GELU_STEPS;
-        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
-        if (a0 < GELU_END) {
-            const int k = (int)p0;
-            t0 = serce_gelu_table[k] + (p0 - (float)k) * (serce_gelu_table[k + 1] - serce_gelu_table[k]);
-        }
-        if (a1 < GELU_END) {
-            const int k = (int)p1;
-            t1 = serce_gelu_table[k] + (p1 - (float)k) * (serce_gelu_table[k + 1] - serce_gelu_table[k]);
-        }
-        if (a2 < GELU_END) {
-            const int k = (int)p2;
-            t2 = serce_gelu_table[k] + (p2 - (float)k) * (serce_gelu_table[k + 1] - serce_gelu_table[k]);
-        }
-        if (a3 < GELU_END) {
-            const int k = (int)p3;
-            t3 = serce_gelu_table[k] + (p3 - (float)k) * (serce_gelu_table[k + 1] - serce_gelu_table[k]);
-        }
-        x[i] = x0 > 0.0f ? x0 - t0 : -t0;
-        x[i + 1] = x1 > 0.0f ? x1 - t1 : -t1;
-        x[i + 2] = x2 > 0.0f ? x2 - t2 : -t2;
-        x[i + 3] = x3 > 0.0f ? x3 - t3 : -t3;
+#if defined(__arm__) && defined(__ARM_FP) && !defined(__ARM_NEON) && !defined(__thumb__)
+    if (serce_vfp_vec && n >= 8) {
+        serce_gelu_vfpvec(x, n);
+        i = n & ~(size_t)7;
     }
+#endif
+    const float C = 5.199999809e+00f;
     for (; i < n; i++) {
         const float xi = x[i], a = fabsf(xi);
-        float tail = 0.0f;
-        if (a < GELU_END) {
-            const float p = a * GELU_STEPS;
-            const int k = (int)p;
-            tail = serce_gelu_table[k] + (p - (float)k) * (serce_gelu_table[k + 1] - serce_gelu_table[k]);
-        }
-        x[i] = xi > 0.0f ? xi - tail : -tail;
+        const float t2 = (a + C) - fabsf(a - C);
+        const float relu = 0.5f * (xi + a);
+        float q = 1.119504959e-04f + t2 * -5.521781986e-06f;
+        q = q * t2 + -1.314688998e-04f;
+        q = q * t2 + -7.261062972e-03f;
+        q = q * t2 + -4.196080938e-02f;
+        q = q * t2 + 8.409001231e-01f;
+        q *= q;
+        q *= q;
+        q *= q;
+        x[i] = relu - q * t2;
     }
 }
 
@@ -711,7 +708,14 @@ static inline float softplus_nn(float x) { return x > 20.0f ? x : log1pf(expf(x)
 #endif
 
 static inline void add(float *x, const float *y, size_t n) {
-    for (size_t i = 0; i < n; i++) x[i] += y[i];
+    size_t i = 0;
+#if defined(SERCE_SCALAR_KERNEL) && defined(__arm__) && defined(__ARM_FP) && !defined(__ARM_NEON) && !defined(__thumb__)
+    if (serce_vfp_vec && n >= 8) {
+        serce_add_vfpvec(x, y, n);
+        i = n & ~(size_t)7;
+    }
+#endif
+    for (; i < n; i++) x[i] += y[i];
 }
 
 /* y[f, c] = x[f, c] + g[c] * d[f, c]; y may alias x. */
@@ -860,12 +864,16 @@ static inline float lerp_at(const float *x, int m, int k, int n) {
     return x[i] * (1.0f - lam) + x[i < m - 1 ? i + 1 : i] * lam;
 }
 
-static inline float rand01(uint64_t *state) { /* splitmix64 -> [0, 1) */
+static inline uint32_t rand24(uint64_t *state) { /* splitmix64 -> top 24 bits */
     uint64_t z = (*state += 0x9E3779B97F4A7C15ull);
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
     z ^= z >> 31;
-    return (float)(z >> 40) * (1.0f / 16777216.0f);
+    return (uint32_t)(z >> 40);
+}
+
+static inline float rand01(uint64_t *state) { /* splitmix64 -> [0, 1) */
+    return (float)rand24(state) * (1.0f / 16777216.0f);
 }
 
 static inline float gauss(uint64_t *rng) { /* Box-Muller */
