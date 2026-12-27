@@ -72,34 +72,48 @@ static inline int has_tensor(const loader_t *L, const char *name) {
     return 0;
 }
 
-#ifdef SERCE_SCALAR_KERNEL
-/* Repack row-major (in, out) weights into (out/4, in, 4) panels plus trailing (in, out%4) columns, in place. */
-static inline int pack_w4_inplace(float *w, int in, int out) {
+#if defined(SERCE_SCALAR_KERNEL)
+#define SERCE_PACK_W 4
+#elif defined(__AVX__) || defined(__aarch64__)
+#define SERCE_PACK_W 16
+#else
+#define SERCE_PACK_W 8
+#endif
+
+/* Repack row-major (in, out) weights into descending column panels: width SERCE_PACK_W, then 8 (when PACK_W==16),
+ * then 4, then out&3. Panel starting at column o with width pw has row i at w + o*in + i*pw. */
+static inline int pack_w_inplace(float *w, int in, int out) {
     if (out < 4 || in <= 0) return 0;
-    float *tmp = malloc(sizeof(float) * (size_t)in * out);
+    float *tmp = malloc(sizeof(float) * (size_t)in * (size_t)out);
     if (!tmp) return -1;
-    const int full = out & ~3, rem = out & 3;
     float *dst = tmp;
-    for (int o = 0; o < full; o += 4)
+    int o = 0;
+#if SERCE_PACK_W == 16
+    for (; o + 16 <= out; o += 16)
+        for (int i = 0; i < in; i++, dst += 16) memcpy(dst, w + (size_t)i * out + o, 16 * sizeof(float));
+#endif
+#if SERCE_PACK_W >= 8
+    for (; o + 8 <= out; o += 8)
+        for (int i = 0; i < in; i++, dst += 8) memcpy(dst, w + (size_t)i * out + o, 8 * sizeof(float));
+#endif
+    for (; o + 4 <= out; o += 4)
         for (int i = 0; i < in; i++, dst += 4) memcpy(dst, w + (size_t)i * out + o, 4 * sizeof(float));
+    const int rem = out - o;
     if (rem > 0)
-        for (int i = 0; i < in; i++, dst += rem) memcpy(dst, w + (size_t)i * out + full, (size_t)rem * sizeof(float));
-    memcpy(w, tmp, sizeof(float) * (size_t)in * out);
+        for (int i = 0; i < in; i++, dst += rem) memcpy(dst, w + (size_t)i * out + o, (size_t)rem * sizeof(float));
+    memcpy(w, tmp, sizeof(float) * (size_t)in * (size_t)out);
     free(tmp);
     return 0;
 }
-#endif
 
 static inline void get_linear(loader_t *L, linear_t *l, const char *p, int in, int out) {
     char n[96];
     snprintf(n, sizeof n, "%s.w", p);
     float *w = need(L, n, 2, in, out, 0);
-#ifdef SERCE_SCALAR_KERNEL
-    if (!L->failed && w && pack_w4_inplace(w, in, out) != 0) {
+    if (!L->failed && w && pack_w_inplace(w, in, out) != 0) {
         snprintf(L->err, L->errlen, "out of memory");
         L->failed = 1;
     }
-#endif
     l->w = w;
     snprintf(n, sizeof n, "%s.b", p);
     l->b = need(L, n, 1, out, 0, 0);
@@ -120,15 +134,13 @@ static inline void get_conv(loader_t *L, conv_t *c, const char *p, int k, int in
     char n[96];
     snprintf(n, sizeof n, "%s.w", p);
     float *w = need(L, n, 3, k, in, out);
-#ifdef SERCE_SCALAR_KERNEL
     if (!L->failed && w)
         for (int j = 0; j < k; j++)
-            if (pack_w4_inplace(w + (size_t)j * in * out, in, out) != 0) {
+            if (pack_w_inplace(w + (size_t)j * in * out, in, out) != 0) {
                 snprintf(L->err, L->errlen, "out of memory");
                 L->failed = 1;
                 break;
             }
-#endif
     c->w = w;
     snprintf(n, sizeof n, "%s.b", p);
     c->b = need(L, n, 1, out, 0, 0);
@@ -484,61 +496,331 @@ static inline void linear_add(const float *restrict w, int in, int out, const fl
 #else
 #define SERCE_VECTORS 1
 
-/* y += x w for `rows` rows and the first `wide` vectors of columns: the sums stay in registers over all inputs. */
-#define MUL_TILE(name, vec)                                                                                                    \
-    static inline __attribute__((always_inline)) void name(const float *w, int in, int out, const float *x, float *y, int rows, \
-                                                           int wide) {                                                         \
-        vec sum[6][2];                                                                                                         \
-        for (int r = 0; r < rows; r++)                                                                                         \
-            for (int k = 0; k < wide; k++) sum[r][k] = ((const vec *)(y + (size_t)r * out))[k];                                \
-        for (int i = 0; i < in; i++, w += out)                                                                                 \
-            for (int r = 0; r < rows; r++)                                                                                     \
-                for (int k = 0; k < wide; k++) sum[r][k] += x[(size_t)r * in + i] * ((const vec *)w)[k];                       \
-        for (int r = 0; r < rows; r++)                                                                                         \
-            for (int k = 0; k < wide; k++) ((vec *)(y + (size_t)r * out))[k] = sum[r][k];                                      \
-    }
-MUL_TILE(mul_tile8, v8)
-MUL_TILE(mul_tile4, v4)
-#undef MUL_TILE
+#if defined(__AVX__)
+#define SERCE_VEC_W 8
+typedef v8 serce_vec_t;
+#elif defined(__aarch64__)
+#define SERCE_VEC_W 4
+typedef v4 serce_vec_t;
+#else
+#define SERCE_VEC_W 4
+typedef v4 serce_vec_t;
+#endif
 
-/* y += x w for T rows of x; w: (in, out) */
-static inline void linear_add(const float *restrict w, int in, int out, const float *restrict x, int T, float *restrict y) {
-#define COLUMNS(tile, wide)                                                                                                    \
-    do {                                                                                                                       \
-        int t = 0;                                                                                                             \
-        for (; t + 6 <= rows; t += 6) tile(w + o, in, out, x + (size_t)t * in, y + (size_t)t * out + o, 6, wide);              \
-        for (; t + 2 <= rows; t += 2) tile(w + o, in, out, x + (size_t)t * in, y + (size_t)t * out + o, 2, wide);              \
-        for (; t < rows; t++) tile(w + o, in, out, x + (size_t)t * in, y + (size_t)t * out + o, 1, wide);                      \
-    } while (0)
-    for (int t0 = 0; t0 < T; t0 += 48, x += (size_t)48 * in, y += (size_t)48 * out) { /* rows that stay in the cache */
-        const int rows = T - t0 < 48 ? T - t0 : 48;
-        int o = 0;
-        for (; o + 16 <= out; o += 16) COLUMNS(mul_tile8, 2);
-        for (; o + 4 <= out; o += 4) COLUMNS(mul_tile4, 1);
-        for (int t = 0; o < out && t < rows; t++)
-            for (int i = 0; i < in; i++)
-                for (int k = o; k < out; k++) y[(size_t)t * out + k] += x[(size_t)t * in + i] * w[(size_t)i * out + k];
+static inline float hsum_v4(v4 v) { return (v[0] + v[1]) + (v[2] + v[3]); }
+
+static inline float hsum_vec(serce_vec_t v) {
+#if SERCE_VEC_W == 8
+    return ((v[0] + v[1]) + (v[2] + v[3])) + ((v[4] + v[5]) + (v[6] + v[7]));
+#else
+    return (v[0] + v[1]) + (v[2] + v[3]);
+#endif
+}
+
+static inline float hmax_vec(serce_vec_t v) {
+#if SERCE_VEC_W == 8
+    const float m0 = v[0] > v[1] ? v[0] : v[1], m1 = v[2] > v[3] ? v[2] : v[3];
+    const float m2 = v[4] > v[5] ? v[4] : v[5], m3 = v[6] > v[7] ? v[6] : v[7];
+    const float m01 = m0 > m1 ? m0 : m1, m23 = m2 > m3 ? m2 : m3;
+    return m01 > m23 ? m01 : m23;
+#else
+    const float m0 = v[0] > v[1] ? v[0] : v[1], m1 = v[2] > v[3] ? v[2] : v[3];
+    return m0 > m1 ? m0 : m1;
+#endif
+}
+
+static inline float max_f32(const float *p, int n) {
+    if (n <= 0) return -INFINITY;
+    int i = 0;
+    float best = -INFINITY;
+    if (n >= SERCE_VEC_W) {
+        serce_vec_t mv = *(const serce_vec_t *)p;
+        for (i = SERCE_VEC_W; i + SERCE_VEC_W <= n; i += SERCE_VEC_W) {
+            const serce_vec_t xv = *(const serce_vec_t *)(p + i);
+            for (int k = 0; k < SERCE_VEC_W; k++) mv[k] = xv[k] > mv[k] ? xv[k] : mv[k];
+        }
+        best = hmax_vec(mv);
     }
-#undef COLUMNS
+    for (; i < n; i++)
+        if (p[i] > best) best = p[i];
+    return best;
+}
+
+static inline float sum_f32(const float *p, int n) {
+    serce_vec_t sv = {0};
+    int i = 0;
+    for (; i + SERCE_VEC_W <= n; i += SERCE_VEC_W) sv += *(const serce_vec_t *)(p + i);
+    float s = hsum_vec(sv);
+    for (; i < n; i++) s += p[i];
+    return s;
+}
+
+/* Packed GEMM micro-kernel over `rows` (1..6) rows of unpacked x and contiguous panel w (in x wide*VW). */
+#define MUL_PANEL_DIR(name, vec, wide)                                                                                         \
+    static inline __attribute__((always_inline)) void name(const float *restrict x, int x_stride, const float *restrict wp,    \
+                                                           int n, float *restrict y, int out, int rows,                        \
+                                                           const float *restrict init, int init_zero) {                        \
+        vec s[6][wide];                                                                                                        \
+        if (init) {                                                                                                            \
+            vec bv[wide];                                                                                                      \
+            for (int k = 0; k < wide; k++) bv[k] = ((const vec *)init)[k];                                                     \
+            for (int r = 0; r < rows; r++)                                                                                     \
+                for (int k = 0; k < wide; k++) s[r][k] = bv[k];                                                                \
+        } else if (init_zero) {                                                                                                \
+            for (int r = 0; r < rows; r++)                                                                                     \
+                for (int k = 0; k < wide; k++) s[r][k] = (vec){0};                                                             \
+        } else {                                                                                                               \
+            for (int r = 0; r < rows; r++) {                                                                                   \
+                const float *yr = y + (size_t)r * out;                                                                         \
+                for (int k = 0; k < wide; k++) s[r][k] = ((const vec *)yr)[k];                                                 \
+            }                                                                                                                  \
+        }                                                                                                                      \
+        for (int i = 0; i < n; i++, wp += (wide) * (int)(sizeof(vec) / sizeof(float))) {                                       \
+            vec wv[wide];                                                                                                      \
+            for (int k = 0; k < wide; k++) wv[k] = ((const vec *)wp)[k];                                                       \
+            for (int r = 0; r < rows; r++) {                                                                                   \
+                const float xr = x[(size_t)r * x_stride + i];                                                                  \
+                for (int k = 0; k < wide; k++) s[r][k] += xr * wv[k];                                                          \
+            }                                                                                                                  \
+        }                                                                                                                      \
+        for (int r = 0; r < rows; r++) {                                                                                       \
+            float *yr = y + (size_t)r * out;                                                                                   \
+            for (int k = 0; k < wide; k++) ((vec *)yr)[k] = s[r][k];                                                           \
+        }                                                                                                                      \
+    }
+
+/* T == 1 GEMV micro-kernel: unroll by 4 with independent accumulators to hide FMA latency. */
+#define GEMV_PANEL(name, vec, wide)                                                                                            \
+    static inline __attribute__((always_inline)) void name(const float *restrict x, const float *restrict wp, int in,          \
+                                                           float *restrict y, const float *restrict init, int init_zero) {     \
+        enum { VW = (int)(sizeof(vec) / sizeof(float)), PW = (wide) * VW };                                                    \
+        vec s0[wide], s1[wide], s2[wide], s3[wide];                                                                            \
+        if (init)                                                                                                              \
+            for (int k = 0; k < wide; k++) s0[k] = ((const vec *)init)[k];                                                     \
+        else if (init_zero)                                                                                                    \
+            for (int k = 0; k < wide; k++) s0[k] = (vec){0};                                                                   \
+        else                                                                                                                   \
+            for (int k = 0; k < wide; k++) s0[k] = ((const vec *)y)[k];                                                        \
+        for (int k = 0; k < wide; k++) s1[k] = s2[k] = s3[k] = (vec){0};                                                       \
+        int i = 0;                                                                                                             \
+        for (; i + 4 <= in; i += 4, wp += 4 * PW) {                                                                            \
+            const float x0 = x[i], x1 = x[i + 1], x2 = x[i + 2], x3 = x[i + 3];                                                \
+            for (int k = 0; k < wide; k++) {                                                                                   \
+                s0[k] += x0 * ((const vec *)(wp + 0 * PW))[k];                                                                 \
+                s1[k] += x1 * ((const vec *)(wp + 1 * PW))[k];                                                                 \
+                s2[k] += x2 * ((const vec *)(wp + 2 * PW))[k];                                                                 \
+                s3[k] += x3 * ((const vec *)(wp + 3 * PW))[k];                                                                 \
+            }                                                                                                                  \
+        }                                                                                                                      \
+        for (; i < in; i++, wp += PW) {                                                                                        \
+            const float x0 = x[i];                                                                                             \
+            for (int k = 0; k < wide; k++) s0[k] += x0 * ((const vec *)wp)[k];                                                 \
+        }                                                                                                                      \
+        for (int k = 0; k < wide; k++) ((vec *)y)[k] = (s0[k] + s1[k]) + (s2[k] + s3[k]);                                      \
+    }
+
+#if defined(__AVX__)
+#define SERCE_MAIN_WIDE 2
+#elif defined(__aarch64__)
+#define SERCE_MAIN_WIDE 4
+#else
+#define SERCE_MAIN_WIDE 2
+#endif
+
+MUL_PANEL_DIR(mul_dir_main, serce_vec_t, SERCE_MAIN_WIDE)
+GEMV_PANEL(gemv_main, serce_vec_t, SERCE_MAIN_WIDE)
+#if SERCE_PACK_W == 16
+#define SERCE_W8_WIDE (8 / SERCE_VEC_W)
+MUL_PANEL_DIR(mul_dir_w8, serce_vec_t, SERCE_W8_WIDE)
+GEMV_PANEL(gemv_w8, serce_vec_t, SERCE_W8_WIDE)
+#endif
+MUL_PANEL_DIR(mul_dir_w4, v4, 1)
+GEMV_PANEL(gemv_w4, v4, 1)
+#undef MUL_PANEL_DIR
+#undef GEMV_PANEL
+
+static inline void linear_tail_rem(const float *restrict wt, int n, int rem, const float *restrict x, int x_stride, int rows,
+                                   float *restrict y, int out, const float *restrict init, int init_zero) {
+    if (rem == 1) {
+        int r = 0;
+        for (; r < rows; r++) {
+            const float *xr = x + (size_t)r * x_stride;
+            float acc = init ? init[0] : (init_zero ? 0.0f : y[(size_t)r * out]);
+            serce_vec_t sv = {0};
+            int i = 0;
+            for (; i + SERCE_VEC_W <= n; i += SERCE_VEC_W) sv += *(const serce_vec_t *)(xr + i) * *(const serce_vec_t *)(wt + i);
+            acc += hsum_vec(sv);
+            for (; i < n; i++) acc += xr[i] * wt[i];
+            y[(size_t)r * out] = acc;
+        }
+        return;
+    }
+    int r = 0;
+    for (; r + 2 <= rows; r += 2) {
+        const float *x0 = x + (size_t)r * x_stride, *x1 = x0 + x_stride;
+        float *y0 = y + (size_t)r * out, *y1 = y0 + out;
+        float a0 = init ? init[0] : (init_zero ? 0.0f : y0[0]);
+        float a1 = init ? init[1] : (init_zero ? 0.0f : y0[1]);
+        float a2 = rem > 2 ? (init ? init[2] : (init_zero ? 0.0f : y0[2])) : 0.0f;
+        float b0 = init ? init[0] : (init_zero ? 0.0f : y1[0]);
+        float b1 = init ? init[1] : (init_zero ? 0.0f : y1[1]);
+        float b2 = rem > 2 ? (init ? init[2] : (init_zero ? 0.0f : y1[2])) : 0.0f;
+        const float *wp = wt;
+        for (int i = 0; i < n; i++, wp += rem) {
+            const float v0 = x0[i], v1 = x1[i];
+            a0 += v0 * wp[0], a1 += v0 * wp[1];
+            b0 += v1 * wp[0], b1 += v1 * wp[1];
+            if (rem > 2) a2 += v0 * wp[2], b2 += v1 * wp[2];
+        }
+        y0[0] = a0, y0[1] = a1;
+        y1[0] = b0, y1[1] = b1;
+        if (rem > 2) y0[2] = a2, y1[2] = b2;
+    }
+    if (r < rows) {
+        const float *xr = x + (size_t)r * x_stride;
+        float *yr = y + (size_t)r * out;
+        float a0 = init ? init[0] : (init_zero ? 0.0f : yr[0]);
+        float a1 = init ? init[1] : (init_zero ? 0.0f : yr[1]);
+        float a2 = rem > 2 ? (init ? init[2] : (init_zero ? 0.0f : yr[2])) : 0.0f;
+        const float *wp = wt;
+        for (int i = 0; i < n; i++, wp += rem) {
+            const float v0 = xr[i];
+            a0 += v0 * wp[0], a1 += v0 * wp[1];
+            if (rem > 2) a2 += v0 * wp[2];
+        }
+        yr[0] = a0, yr[1] = a1;
+        if (rem > 2) yr[2] = a2;
+    }
+}
+
+/* y = (bias ? bias : (init_zero ? 0 : y)) + x[:, 0:in] * w[w_i0:w_i0+in, :] for panel-packed w.
+ * Uses direct row reads with zero packing buffer: row-group-outer keeps x[6 x in] in L1D for L2-resident weights,
+ * and panel-outer over M_BLK=48 blocks keeps large (>256 KB) weights hot in L2 across rows. */
+static inline void linear_packed_add(const float *restrict w, int w_in, int w_i0, int in, int out, const float *restrict x, int T,
+                                     float *restrict y, const float *restrict bias, int init_zero) {
+    if (T <= 0 || in <= 0 || out <= 0) return;
+    if (T == 1) {
+        int o = 0;
+        for (; o + SERCE_PACK_W <= out; o += SERCE_PACK_W)
+            gemv_main(x, w + ((size_t)o * w_in + (size_t)w_i0 * SERCE_PACK_W), in, y + o, bias ? bias + o : NULL, init_zero);
+#if SERCE_PACK_W == 16
+        if (o + 8 <= out) {
+            gemv_w8(x, w + ((size_t)o * w_in + (size_t)w_i0 * 8), in, y + o, bias ? bias + o : NULL, init_zero);
+            o += 8;
+        }
+#endif
+        if (o + 4 <= out) {
+            gemv_w4(x, w + ((size_t)o * w_in + (size_t)w_i0 * 4), in, y + o, bias ? bias + o : NULL, init_zero);
+            o += 4;
+        }
+        if (o < out) {
+            const int rem = out - o;
+            linear_tail_rem(w + (size_t)o * w_in + (size_t)w_i0 * rem, in, rem, x, in, 1, y + o, out, bias ? bias + o : NULL,
+                            init_zero);
+        }
+        return;
+    }
+#define RUN_ROWS(r_cnt)                                                                                                        \
+    do {                                                                                                                       \
+        const float *xr = x + (size_t)t * in;                                                                                  \
+        float *yr = y + (size_t)t * out;                                                                                       \
+        int o = 0;                                                                                                             \
+        for (; o + SERCE_PACK_W <= out; o += SERCE_PACK_W)                                                                     \
+            mul_dir_main(xr, in, w + (size_t)o * w_in + (size_t)w_i0 * SERCE_PACK_W, in, yr + o, out, r_cnt,                   \
+                         bias ? bias + o : NULL, init_zero);                                                                   \
+        if (SERCE_PACK_W == 16 && o + 8 <= out) {                                                                              \
+            mul_dir_w8_call(xr, in, w + (size_t)o * w_in + (size_t)w_i0 * 8, in, yr + o, out, r_cnt, bias ? bias + o : NULL,   \
+                            init_zero);                                                                                        \
+            o += 8;                                                                                                            \
+        }                                                                                                                      \
+        if (o + 4 <= out) {                                                                                                    \
+            mul_dir_w4(xr, in, w + (size_t)o * w_in + (size_t)w_i0 * 4, in, yr + o, out, r_cnt, bias ? bias + o : NULL,        \
+                       init_zero);                                                                                             \
+            o += 4;                                                                                                            \
+        }                                                                                                                      \
+        if (o < out) {                                                                                                         \
+            const int rem = out - o;                                                                                           \
+            linear_tail_rem(w + (size_t)o * w_in + (size_t)w_i0 * rem, in, rem, xr, in, r_cnt, yr + o, out,                    \
+                            bias ? bias + o : NULL, init_zero);                                                                \
+        }                                                                                                                      \
+    } while (0)
+#if SERCE_PACK_W == 16
+#define mul_dir_w8_call mul_dir_w8
+#else
+#define mul_dir_w8_call mul_dir_w4
+#endif
+    if ((size_t)in * (size_t)out <= 65536 || T < 12) {
+        int t = 0;
+        for (; t + 6 <= T; t += 6) RUN_ROWS(6);
+        if (t + 4 <= T) {
+            RUN_ROWS(4);
+            t += 4;
+        }
+        if (t + 2 <= T) {
+            RUN_ROWS(2);
+            t += 2;
+        }
+        if (t < T) RUN_ROWS(1);
+#undef RUN_ROWS
+    } else {
+        enum { M_BLK = 48 };
+#define DISPATCH_PANEL(pw, pdir)                                                                                               \
+    do {                                                                                                                       \
+        const float *wp = w + (size_t)o * w_in + (size_t)w_i0 * (pw);                                                          \
+        const float *bi = bias ? bias + o : NULL;                                                                              \
+        float *yo = y_base + o;                                                                                                \
+        int t = 0;                                                                                                             \
+        for (; t + 6 <= rows; t += 6) pdir(x_base + (size_t)t * in, in, wp, in, yo + (size_t)t * out, out, 6, bi, init_zero);  \
+        if (t + 4 <= rows) {                                                                                                   \
+            pdir(x_base + (size_t)t * in, in, wp, in, yo + (size_t)t * out, out, 4, bi, init_zero);                            \
+            t += 4;                                                                                                            \
+        }                                                                                                                      \
+        if (t + 2 <= rows) {                                                                                                   \
+            pdir(x_base + (size_t)t * in, in, wp, in, yo + (size_t)t * out, out, 2, bi, init_zero);                            \
+            t += 2;                                                                                                            \
+        }                                                                                                                      \
+        if (t < rows) pdir(x_base + (size_t)t * in, in, wp, in, yo + (size_t)t * out, out, 1, bi, init_zero);                  \
+    } while (0)
+        for (int t0 = 0; t0 < T; t0 += M_BLK) {
+            const int rows = T - t0 < M_BLK ? T - t0 : M_BLK;
+            const float *x_base = x + (size_t)t0 * in;
+            float *y_base = y + (size_t)t0 * out;
+            int o = 0;
+            for (; o + SERCE_PACK_W <= out; o += SERCE_PACK_W) DISPATCH_PANEL(SERCE_PACK_W, mul_dir_main);
+#if SERCE_PACK_W == 16
+            if (o + 8 <= out) {
+                DISPATCH_PANEL(8, mul_dir_w8);
+                o += 8;
+            }
+#endif
+            if (o + 4 <= out) {
+                DISPATCH_PANEL(4, mul_dir_w4);
+                o += 4;
+            }
+            if (o < out) {
+                const int rem = out - o;
+                linear_tail_rem(w + (size_t)o * w_in + (size_t)w_i0 * rem, in, rem, x_base, in, rows, y_base + o, out,
+                                bias ? bias + o : NULL, init_zero);
+            }
+        }
+#undef DISPATCH_PANEL
+    }
+#undef mul_dir_w8_call
+}
+
+static inline void linear_packed_zero(const float *restrict w, int w_in, int w_i0, int in, int out, const float *restrict x, int T,
+                                      float *restrict y) {
+    linear_packed_add(w, w_in, w_i0, in, out, x, T, y, NULL, 1);
 }
 
 #endif
 
 static inline void linear_add_slice(const linear_t *l, int i0, int n, const float *x, int T, float *y) {
-#ifdef SERCE_SCALAR_KERNEL
     linear_packed_add(l->w, l->in, i0, n, l->out, x, T, y, NULL, 0);
-#else
-    linear_add(l->w + (size_t)i0 * l->out, n, l->out, x, T, y);
-#endif
 }
 
 static inline void linear(const linear_t *l, const float *x, int T, float *y) {
-#ifdef SERCE_SCALAR_KERNEL
     linear_packed_add(l->w, l->in, 0, l->in, l->out, x, T, y, l->b, 0);
-#else
-    for (int t = 0; t < T; t++) memcpy(y + (size_t)t * l->out, l->b, sizeof(float) * l->out);
-    linear_add_slice(l, 0, l->in, x, T, y);
-#endif
 }
 
 static inline void layer_norm(const norm_t *n, const float *x, int T, float *y) { /* eps 1e-5; y may be x */
@@ -572,15 +854,39 @@ static inline void layer_norm(const norm_t *n, const float *x, int T, float *y) 
         for (c = 0; c < dim; c++) yt[c] = (xt[c] - mean) * inv * n->g[c] + n->b[c];
     }
 #else
+    const int dim = n->dim;
+    const float inv_dim = 1.0f / (float)dim;
     for (int t = 0; t < T; t++) {
-        const float *xt = x + (size_t)t * n->dim;
-        float *yt = y + (size_t)t * n->dim;
-        double mean = 0.0, var = 0.0;
-        for (int c = 0; c < n->dim; c++) mean += xt[c];
-        mean /= n->dim;
-        for (int c = 0; c < n->dim; c++) var += (xt[c] - mean) * (xt[c] - mean);
-        const float inv = (float)(1.0 / sqrt(var / n->dim + 1e-5)), mu = (float)mean;
-        for (int c = 0; c < n->dim; c++) yt[c] = (xt[c] - mu) * inv * n->g[c] + n->b[c];
+        const float *xt = x + (size_t)t * dim;
+        float *yt = y + (size_t)t * dim;
+        serce_vec_t ms = {0};
+        int c = 0;
+        for (; c + SERCE_VEC_W <= dim; c += SERCE_VEC_W) ms += *(const serce_vec_t *)(xt + c);
+        float mean = hsum_vec(ms);
+        for (; c < dim; c++) mean += xt[c];
+        mean *= inv_dim;
+        serce_vec_t vm;
+        for (int k = 0; k < SERCE_VEC_W; k++) vm[k] = mean;
+        serce_vec_t vs = {0};
+        for (c = 0; c + SERCE_VEC_W <= dim; c += SERCE_VEC_W) {
+            const serce_vec_t d = *(const serce_vec_t *)(xt + c) - vm;
+            vs += d * d;
+        }
+        float var = hsum_vec(vs);
+        for (; c < dim; c++) {
+            const float d = xt[c] - mean;
+            var += d * d;
+        }
+        const float inv = 1.0f / sqrtf(var * inv_dim + 1e-5f);
+        serce_vec_t vinv;
+        for (int k = 0; k < SERCE_VEC_W; k++) vinv[k] = inv;
+        for (c = 0; c + SERCE_VEC_W <= dim; c += SERCE_VEC_W) {
+            const serce_vec_t xv = *(const serce_vec_t *)(xt + c);
+            const serce_vec_t gv = *(const serce_vec_t *)(n->g + c);
+            const serce_vec_t bv = *(const serce_vec_t *)(n->b + c);
+            *(serce_vec_t *)(yt + c) = (xv - vm) * (vinv * gv) + bv;
+        }
+        for (; c < dim; c++) yt[c] = (xt[c] - mean) * inv * n->g[c] + n->b[c];
     }
 #endif
 }
@@ -591,11 +897,23 @@ static inline float silu(float x) { return x * sigmoid(x); }
 
 /* e^x within 2e-7, for x <= 88; plain arithmetic, so loops over it vectorize. */
 static inline float fast_expf(float x) {
-    x = x < -87.0f ? -87.0f : x;
+    x = x < -87.0f ? -87.0f : (x > 88.0f ? 88.0f : x);
     const float n = (x * 1.44269504f + 12582912.0f) - 12582912.0f; /* rounds to an integer */
     const float r = (x - n * 0.693359375f) + n * 2.12194440e-4f;
     const float p = 1.0f + r * (1.0f + r * (0.5f + r * (1.6666666e-1f + r * (4.1666666e-2f + r * (8.3333333e-3f + r * 1.3888889e-3f)))));
-    const int32_t bits = ((int32_t)n + 127) * (1 << 23);
+    const uint32_t bits = (uint32_t)((int32_t)n + 127) << 23;
+    float two_n;
+    memcpy(&two_n, &bits, sizeof two_n);
+    return p * two_n;
+}
+
+/* e^x for x <= 0 (softmax): skips the upper clamp. */
+static inline float fast_expf_neg(float x) {
+    x = x < -87.0f ? -87.0f : x;
+    const float n = (x * 1.44269504f + 12582912.0f) - 12582912.0f;
+    const float r = (x - n * 0.693359375f) + n * 2.12194440e-4f;
+    const float p = 1.0f + r * (1.0f + r * (0.5f + r * (1.6666666e-1f + r * (4.1666666e-2f + r * (8.3333333e-3f + r * 1.3888889e-3f)))));
+    const uint32_t bits = (uint32_t)((int32_t)n + 127) << 23;
     float two_n;
     memcpy(&two_n, &bits, sizeof two_n);
     return p * two_n;
@@ -677,6 +995,10 @@ static inline float sigmoid_nn(float x) { /* within 3e-6; zero expf, zero vdiv *
     return x >= 0.0f ? s : 1.0f - s;
 }
 
+static inline float expf_neg_nn(float x) { return expf_nn(x); }
+static inline void sin_cos_arr(const float *restrict x, float *restrict sn, float *restrict cs, int n) {
+    for (int i = 0; i < n; i++) sin_cos(x[i], &sn[i], &cs[i]);
+}
 static inline void gelu_fast(float *x, size_t n) { gelu_all(x, n); }
 
 static inline float softplus_nn(float x) { /* within 2e-5; zero log1pf/expf */
@@ -687,24 +1009,49 @@ static inline float softplus_nn(float x) { /* within 2e-5; zero log1pf/expf */
     return serce_softplus_table[k] + (p - (float)k) * (serce_softplus_table[k + 1] - serce_softplus_table[k]);
 }
 #else
-static inline void gelu_all(float *x, size_t n) {
-    for (size_t i = 0; i < n; i++) x[i] = gelu(x[i]);
-}
-
-/* gelu for the large layers: erf within 1.5e-7 (Abramowitz and Stegun 7.1.26) */
+/* Pure-FMA branchless GELU: ReLU(x) - t * Q_deg5(t)^8 (max err 1.88e-6); zero divisions, zero int ops, vectorizes cleanly. */
 static inline void gelu_fast(float *x, size_t n) {
+    const float C = 5.199999809f;
     for (size_t i = 0; i < n; i++) {
-        const float z = fabsf(x[i]) * 0.70710678118654752f, t = 1.0f / (1.0f + 0.3275911f * z);
-        const float tail = t * (0.254829592f + t * (-0.284496736f + t * (1.421413741f + t * (-1.453152027f + t * 1.061405429f)))) * fast_expf(-z * z);
-        const float up = 0.5f * tail * x[i]; /* x (1 - Phi(|x|)) */
-        x[i] = x[i] > 0.0f ? x[i] - up : up;
+        const float xi = x[i], a = fabsf(xi);
+        const float t = a < C ? a : C;
+        const float relu = xi > 0.0f ? xi : 0.0f;
+        float q = -1.926894765e-04f * t + 1.953326166e-03f;
+        q = q * t + -1.146942843e-03f;
+        q = q * t + -3.167298064e-02f;
+        q = q * t + -9.151717275e-02f;
+        q = q * t + 9.170081019e-01f;
+        q *= q;
+        q *= q;
+        q *= q;
+        x[i] = relu - q * t;
     }
 }
 
-static inline void sin_cos(float x, float *s, float *c) { *s = sinf(x), *c = cosf(x); }
-static inline float expf_nn(float x) { return expf(x); }
-static inline float sigmoid_nn(float x) { return sigmoid(x); }
-static inline float softplus_nn(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
+static inline void gelu_all(float *x, size_t n) { gelu_fast(x, n); }
+
+/* Cody-Waite range reduction + degree-7/6 minimax sin/cos on [-pi/4, pi/4] (max err 8.3e-8 on [-200, 200]). */
+static inline void sin_cos(float x, float *s, float *c) {
+    const float kf = (x * 0.63661977236758134f + 12582912.0f) - 12582912.0f;
+    const uint32_t q = (uint32_t)(int32_t)kf;
+    const float r = ((x - kf * 1.5703125f) - kf * 4.837512969970703e-4f) - kf * 7.549789948768648e-8f;
+    const float r2 = r * r;
+    const float sp = r + r * r2 * (-1.6666654611e-1f + r2 * (8.3321608736e-3f + r2 * -1.9515295891e-4f));
+    const float cp = 1.0f + r2 * (-0.5f + r2 * (4.166664568298827e-2f + r2 * (-1.388731625493765e-3f + r2 * 2.443315711809948e-5f)));
+    const float sn0 = (q & 1u) ? cp : sp;
+    const float cs0 = (q & 1u) ? sp : cp;
+    *s = (q & 2u) ? -sn0 : sn0;
+    *c = ((q + 1u) & 2u) ? -cs0 : cs0;
+}
+
+static inline float expf_nn(float x) { return fast_expf(x); }
+static inline float expf_neg_nn(float x) { return fast_expf_neg(x); }
+static inline float sigmoid_nn(float x) { return 1.0f / (1.0f + fast_expf(-x)); }
+static inline float softplus_nn(float x) { return x > 20.0f ? x : log1pf(fast_expf(x)); }
+
+static inline void sin_cos_arr(const float *restrict x, float *restrict sn, float *restrict cs, int n) {
+    for (int i = 0; i < n; i++) sin_cos(x[i], &sn[i], &cs[i]);
+}
 #endif
 
 static inline void add(float *x, const float *y, size_t n) {
@@ -774,14 +1121,43 @@ static inline void dwconv_dil(const dwconv_t *c, const float *x, int T, int pad,
         }
     }
 #else
+    const int K = c->k, C = c->ch, hi = T - (K - 1) * dilation + pad;
+    const size_t x_step = (size_t)dilation * C;
     for (int t = 0; t < T; t++) {
-        float *yt = y + (size_t)t * c->ch;
-        memcpy(yt, c->b, sizeof(float) * c->ch);
-        for (int j = 0; j < c->k; j++) {
-            const int s = t + j * dilation - pad;
-            if (s < 0 || s >= T) continue;
-            const float *w = c->w + (size_t)j * c->ch, *xs = x + (size_t)s * c->ch;
-            for (int ch = 0; ch < c->ch; ch++) yt[ch] += w[ch] * xs[ch];
+        float *yt = y + (size_t)t * C;
+        if (t >= pad && t < hi) {
+            const float *xp0 = x + (size_t)(t - pad) * C;
+            int ch = 0;
+            for (; ch + 2 * SERCE_VEC_W <= C; ch += 2 * SERCE_VEC_W) {
+                serce_vec_t a0 = *(const serce_vec_t *)(c->b + ch);
+                serce_vec_t a1 = *(const serce_vec_t *)(c->b + ch + SERCE_VEC_W);
+                const float *wp = c->w + ch, *xp = xp0 + ch;
+                for (int j = 0; j < K; j++, wp += C, xp += x_step) {
+                    a0 += *(const serce_vec_t *)wp * *(const serce_vec_t *)xp;
+                    a1 += *(const serce_vec_t *)(wp + SERCE_VEC_W) * *(const serce_vec_t *)(xp + SERCE_VEC_W);
+                }
+                *(serce_vec_t *)(yt + ch) = a0;
+                *(serce_vec_t *)(yt + ch + SERCE_VEC_W) = a1;
+            }
+            for (; ch + SERCE_VEC_W <= C; ch += SERCE_VEC_W) {
+                serce_vec_t a0 = *(const serce_vec_t *)(c->b + ch);
+                const float *wp = c->w + ch, *xp = xp0 + ch;
+                for (int j = 0; j < K; j++, wp += C, xp += x_step) a0 += *(const serce_vec_t *)wp * *(const serce_vec_t *)xp;
+                *(serce_vec_t *)(yt + ch) = a0;
+            }
+            for (; ch < C; ch++) {
+                float a = c->b[ch];
+                for (int j = 0; j < K; j++) a += c->w[(size_t)j * C + ch] * xp0[(size_t)j * x_step + ch];
+                yt[ch] = a;
+            }
+        } else {
+            memcpy(yt, c->b, sizeof(float) * C);
+            for (int j = 0; j < K; j++) {
+                const int s = t + j * dilation - pad;
+                if (s < 0 || s >= T) continue;
+                const float *w = c->w + (size_t)j * C, *xs = x + (size_t)s * C;
+                for (int ch = 0; ch < C; ch++) yt[ch] += w[ch] * xs[ch];
+            }
         }
     }
 #endif
@@ -798,13 +1174,8 @@ static inline void conv1d(const conv_t *c, const float *x, int T, float *y) { /*
     for (int j = 0; j < c->k; j++) { /* tap j reads x[t + j - pad], so the rows t0 .. t1 - 1 */
         const int t0 = j < pad ? pad - j : 0, t1 = j > pad ? T - (j - pad) : T;
         if (t1 > t0) {
-#ifdef SERCE_SCALAR_KERNEL
             linear_packed_add(c->w + (size_t)j * c->in * c->out, c->in, 0, c->in, c->out,
                               x + (size_t)(t0 + j - pad) * c->in, t1 - t0, y + (size_t)t0 * c->out, NULL, 0);
-#else
-            linear_add(c->w + (size_t)j * c->in * c->out, c->in, c->out, x + (size_t)(t0 + j - pad) * c->in, t1 - t0,
-                       y + (size_t)t0 * c->out);
-#endif
         }
     }
 }
@@ -842,15 +1213,48 @@ static inline void adaln_norm(const float *x, int T, int dim, const float *shift
         for (c = 0; c < dim; c++) yt[c] = (xt[c] - mean) * inv * (1.0f + scale[c]) + shift[c];
     }
 #else
+    float g_buf[256];
+    const float *g_eff = NULL;
+    if (dim <= 256) {
+        for (int c = 0; c < dim; c++) g_buf[c] = 1.0f + scale[c];
+        g_eff = g_buf;
+    }
+    const float inv_dim = 1.0f / (float)dim;
     for (int t = 0; t < T; t++) {
         const float *xt = x + (size_t)t * dim;
         float *yt = y + (size_t)t * dim;
-        double mean = 0.0, var = 0.0;
-        for (int c = 0; c < dim; c++) mean += xt[c];
-        mean /= dim;
-        for (int c = 0; c < dim; c++) var += (xt[c] - mean) * (xt[c] - mean);
-        const float inv = (float)(1.0 / sqrt(var / dim + 1e-5)), mu = (float)mean;
-        for (int c = 0; c < dim; c++) yt[c] = (xt[c] - mu) * inv * (1.0f + scale[c]) + shift[c];
+        serce_vec_t ms = {0};
+        int c = 0;
+        for (; c + SERCE_VEC_W <= dim; c += SERCE_VEC_W) ms += *(const serce_vec_t *)(xt + c);
+        float mean = hsum_vec(ms);
+        for (; c < dim; c++) mean += xt[c];
+        mean *= inv_dim;
+        serce_vec_t vm;
+        for (int k = 0; k < SERCE_VEC_W; k++) vm[k] = mean;
+        serce_vec_t vs = {0};
+        for (c = 0; c + SERCE_VEC_W <= dim; c += SERCE_VEC_W) {
+            const serce_vec_t d = *(const serce_vec_t *)(xt + c) - vm;
+            vs += d * d;
+        }
+        float var = hsum_vec(vs);
+        for (; c < dim; c++) {
+            const float d = xt[c] - mean;
+            var += d * d;
+        }
+        const float inv = 1.0f / sqrtf(var * inv_dim + 1e-5f);
+        serce_vec_t vinv;
+        for (int k = 0; k < SERCE_VEC_W; k++) vinv[k] = inv;
+        if (g_eff) {
+            for (c = 0; c + SERCE_VEC_W <= dim; c += SERCE_VEC_W) {
+                const serce_vec_t xv = *(const serce_vec_t *)(xt + c);
+                const serce_vec_t gv = *(const serce_vec_t *)(g_eff + c);
+                const serce_vec_t bv = *(const serce_vec_t *)(shift + c);
+                *(serce_vec_t *)(yt + c) = (xv - vm) * (vinv * gv) + bv;
+            }
+            for (; c < dim; c++) yt[c] = (xt[c] - mean) * inv * g_eff[c] + shift[c];
+        } else {
+            for (c = 0; c < dim; c++) yt[c] = (xt[c] - mean) * inv * (1.0f + scale[c]) + shift[c];
+        }
     }
 #endif
 }
@@ -910,52 +1314,76 @@ static inline void rope_qk(float *qkv, int T, int stride, int dim, int heads) {
     }
 }
 
+static inline void pack_kt_panel(const float *kh, int stride, int hd, int T, float *dst) {
+    int j0 = 0;
+#if SERCE_PACK_W == 16
+    for (; j0 + 16 <= T; j0 += 16)
+        for (int d = 0; d < hd; d++, dst += 16)
+            for (int r = 0; r < 16; r++) dst[r] = kh[(size_t)(j0 + r) * stride + d];
+#endif
+#if SERCE_PACK_W >= 8
+    for (; j0 + 8 <= T; j0 += 8)
+        for (int d = 0; d < hd; d++, dst += 8)
+            for (int r = 0; r < 8; r++) dst[r] = kh[(size_t)(j0 + r) * stride + d];
+#endif
+    for (; j0 + 4 <= T; j0 += 4)
+        for (int d = 0; d < hd; d++, dst += 4)
+            for (int r = 0; r < 4; r++) dst[r] = kh[(size_t)(j0 + r) * stride + d];
+    const int rem = T - j0;
+    if (rem > 0)
+        for (int d = 0; d < hd; d++, dst += rem)
+            for (int r = 0; r < rem; r++) dst[r] = kh[(size_t)(j0 + r) * stride + d];
+}
+
+static inline void pack_v_panel(const float *vh, int stride, int T, int hd, float *dst) {
+    int d0 = 0;
+#if SERCE_PACK_W == 16
+    for (; d0 + 16 <= hd; d0 += 16)
+        for (int j = 0; j < T; j++, dst += 16) memcpy(dst, vh + (size_t)j * stride + d0, 16 * sizeof(float));
+#endif
+#if SERCE_PACK_W >= 8
+    for (; d0 + 8 <= hd; d0 += 8)
+        for (int j = 0; j < T; j++, dst += 8) memcpy(dst, vh + (size_t)j * stride + d0, 8 * sizeof(float));
+#endif
+    for (; d0 + 4 <= hd; d0 += 4)
+        for (int j = 0; j < T; j++, dst += 4) memcpy(dst, vh + (size_t)j * stride + d0, 4 * sizeof(float));
+    const int rem = hd - d0;
+    if (rem > 0)
+        for (int j = 0; j < T; j++, dst += rem) memcpy(dst, vh + (size_t)j * stride + d0, (size_t)rem * sizeof(float));
+}
+
 /* Multi-head attention over a fused (T, 3*dim) qkv: query i attends to keys i - back .. i + fwd (a negative bound is
  * unlimited). scores: T floats. */
 static inline void attention(const float *qkv, int T, int dim, int heads, int back, int fwd, float *out, float *scores) {
     const int hd = dim / heads, stride = 3 * dim;
     const float scale = 1.0f / sqrtf((float)hd);
-#ifdef SERCE_SCALAR_KERNEL
     if (back < 0 && fwd < 0 && T >= 4) {
         const size_t qkv_sz = (size_t)T * hd, s_sz = (size_t)T * T;
-        float *buf = malloc(sizeof(float) * (3 * qkv_sz + s_sz + qkv_sz));
+        float *buf = malloc(sizeof(float) * (4 * qkv_sz + s_sz));
         if (buf) {
             float *Qh = buf, *Kp = Qh + qkv_sz, *Vp = Kp + qkv_sz, *Oh = Vp + qkv_sz, *S = Oh + qkv_sz;
-            const int full_T = T & ~3, rem_T = T & 3;
-            const int full_d = hd & ~3, rem_d = hd & 3;
             for (int h = 0; h < heads; h++) {
                 const float *qh = qkv + h * hd, *kh = qh + dim, *vh = kh + dim;
                 for (int i = 0; i < T; i++) memcpy(Qh + (size_t)i * hd, qh + (size_t)i * stride, sizeof(float) * hd);
-                float *dst = Kp;
-                for (int j0 = 0; j0 < full_T; j0 += 4)
-                    for (int d = 0; d < hd; d++, dst += 4) {
-                        dst[0] = kh[(size_t)j0 * stride + d];
-                        dst[1] = kh[(size_t)(j0 + 1) * stride + d];
-                        dst[2] = kh[(size_t)(j0 + 2) * stride + d];
-                        dst[3] = kh[(size_t)(j0 + 3) * stride + d];
-                    }
-                if (rem_T > 0)
-                    for (int d = 0; d < hd; d++, dst += rem_T)
-                        for (int r = 0; r < rem_T; r++) dst[r] = kh[(size_t)(full_T + r) * stride + d];
+                pack_kt_panel(kh, stride, hd, T, Kp);
                 linear_packed_zero(Kp, hd, 0, hd, T, Qh, T, S);
                 for (int i = 0; i < T; i++) {
                     float *sr = S + (size_t)i * T;
+                    for (int j = 0; j < T; j++) sr[j] *= scale;
+#ifdef SERCE_SCALAR_KERNEL
                     float best = -INFINITY, sum = 0.0f;
-                    for (int j = 0; j < T; j++) {
-                        const float v = sr[j] * scale;
-                        sr[j] = v;
-                        if (v > best) best = v;
-                    }
+                    for (int j = 0; j < T; j++)
+                        if (sr[j] > best) best = sr[j];
                     for (int j = 0; j < T; j++) sum += (sr[j] = expf_nn(sr[j] - best));
                     const float inv_sum = 1.0f / sum;
+#else
+                    const float best = max_f32(sr, T);
+                    for (int j = 0; j < T; j++) sr[j] = expf_neg_nn(sr[j] - best);
+                    const float inv_sum = 1.0f / sum_f32(sr, T);
+#endif
                     for (int j = 0; j < T; j++) sr[j] *= inv_sum;
                 }
-                dst = Vp;
-                for (int d0 = 0; d0 < full_d; d0 += 4)
-                    for (int j = 0; j < T; j++, dst += 4) memcpy(dst, vh + (size_t)j * stride + d0, 4 * sizeof(float));
-                if (rem_d > 0)
-                    for (int j = 0; j < T; j++, dst += rem_d)
-                        memcpy(dst, vh + (size_t)j * stride + full_d, (size_t)rem_d * sizeof(float));
+                pack_v_panel(vh, stride, T, hd, Vp);
                 linear_packed_zero(Vp, T, 0, T, hd, S, T, Oh);
                 for (int i = 0; i < T; i++) memcpy(out + (size_t)i * dim + h * hd, Oh + (size_t)i * hd, sizeof(float) * hd);
             }
@@ -963,12 +1391,12 @@ static inline void attention(const float *qkv, int T, int dim, int heads, int ba
             return;
         }
     }
-#endif
     for (int h = 0; h < heads; h++)
         for (int i = 0; i < T; i++) {
             const int lo = back < 0 || i - back < 0 ? 0 : i - back;
             const int hi = fwd < 0 || i + fwd > T - 1 ? T - 1 : i + fwd;
             const float *q = qkv + (size_t)i * stride + h * hd;
+#ifdef SERCE_SCALAR_KERNEL
             float best = -INFINITY, sum = 0.0f;
             for (int j = lo; j <= hi; j++) {
                 const float *k = qkv + (size_t)j * stride + dim + h * hd;
@@ -983,7 +1411,6 @@ static inline void attention(const float *qkv, int T, int dim, int heads, int ba
             for (int j = lo; j <= hi; j++) sum += (scores[j] = expf_nn(scores[j] - best));
             const float inv_sum = 1.0f / sum;
             float *o = out + (size_t)i * dim + h * hd;
-#ifdef SERCE_SCALAR_KERNEL
             for (int j = lo; j <= hi; j++) scores[j] *= inv_sum;
 #if defined(__arm__) && defined(__ARM_FP) && !defined(__ARM_NEON) && !defined(__thumb__)
             if (serce_vfp_vec && hd >= 4) {
@@ -1005,10 +1432,100 @@ static inline void attention(const float *qkv, int T, int dim, int heads, int ba
                 for (int d = 0; d < hd; d++) o[d] += p * v[d];
             }
 #else
-            memset(o, 0, sizeof(float) * hd);
-            for (int j = lo; j <= hi; j++) {
-                const float p = scores[j] * inv_sum, *v = qkv + (size_t)j * stride + 2 * dim + h * hd;
-                for (int d = 0; d < hd; d++) o[d] += p * v[d];
+            int j = lo;
+            for (; j + 3 <= hi; j += 4) {
+                const float *k0 = qkv + (size_t)j * stride + dim + h * hd;
+                const float *k1 = k0 + stride, *k2 = k1 + stride, *k3 = k2 + stride;
+                serce_vec_t s0 = {0}, s1 = {0}, s2 = {0}, s3 = {0};
+                int d = 0;
+                for (; d + SERCE_VEC_W <= hd; d += SERCE_VEC_W) {
+                    const serce_vec_t qv = *(const serce_vec_t *)(q + d);
+                    s0 += qv * *(const serce_vec_t *)(k0 + d);
+                    s1 += qv * *(const serce_vec_t *)(k1 + d);
+                    s2 += qv * *(const serce_vec_t *)(k2 + d);
+                    s3 += qv * *(const serce_vec_t *)(k3 + d);
+                }
+                float r0 = hsum_vec(s0), r1 = hsum_vec(s1), r2 = hsum_vec(s2), r3 = hsum_vec(s3);
+                for (; d < hd; d++) {
+                    const float qd = q[d];
+                    r0 += qd * k0[d], r1 += qd * k1[d], r2 += qd * k2[d], r3 += qd * k3[d];
+                }
+                scores[j] = r0 * scale, scores[j + 1] = r1 * scale, scores[j + 2] = r2 * scale, scores[j + 3] = r3 * scale;
+            }
+            for (; j <= hi; j++) {
+                const float *k = qkv + (size_t)j * stride + dim + h * hd;
+                serce_vec_t s0 = {0};
+                int d = 0;
+                for (; d + SERCE_VEC_W <= hd; d += SERCE_VEC_W) s0 += *(const serce_vec_t *)(q + d) * *(const serce_vec_t *)(k + d);
+                float r0 = hsum_vec(s0);
+                for (; d < hd; d++) r0 += q[d] * k[d];
+                scores[j] = r0 * scale;
+            }
+            const int len = hi - lo + 1;
+            const float best = max_f32(scores + lo, len);
+            for (int m = lo; m <= hi; m++) scores[m] = expf_neg_nn(scores[m] - best);
+            const float inv_sum = 1.0f / sum_f32(scores + lo, len);
+            for (int m = lo; m <= hi; m++) scores[m] *= inv_sum;
+            float *o = out + (size_t)i * dim + h * hd;
+            const float *v_base = qkv + (size_t)lo * stride + 2 * dim + h * hd;
+            const float *p_base = scores + lo;
+            int d = 0;
+            for (; d + 4 * SERCE_VEC_W <= hd; d += 4 * SERCE_VEC_W) {
+                serce_vec_t a0 = {0}, a1 = {0}, a2 = {0}, a3 = {0};
+                const float *vp = v_base + d;
+                for (int m = 0; m < len; m++, vp += stride) {
+                    const float pm = p_base[m];
+                    a0 += pm * *(const serce_vec_t *)vp;
+                    a1 += pm * *(const serce_vec_t *)(vp + SERCE_VEC_W);
+                    a2 += pm * *(const serce_vec_t *)(vp + 2 * SERCE_VEC_W);
+                    a3 += pm * *(const serce_vec_t *)(vp + 3 * SERCE_VEC_W);
+                }
+                *(serce_vec_t *)(o + d) = a0;
+                *(serce_vec_t *)(o + d + SERCE_VEC_W) = a1;
+                *(serce_vec_t *)(o + d + 2 * SERCE_VEC_W) = a2;
+                *(serce_vec_t *)(o + d + 3 * SERCE_VEC_W) = a3;
+            }
+            for (; d + 3 * SERCE_VEC_W <= hd; d += 3 * SERCE_VEC_W) {
+                serce_vec_t a0 = {0}, a1 = {0}, a2 = {0};
+                const float *vp = v_base + d;
+                for (int m = 0; m < len; m++, vp += stride) {
+                    const float pm = p_base[m];
+                    a0 += pm * *(const serce_vec_t *)vp;
+                    a1 += pm * *(const serce_vec_t *)(vp + SERCE_VEC_W);
+                    a2 += pm * *(const serce_vec_t *)(vp + 2 * SERCE_VEC_W);
+                }
+                *(serce_vec_t *)(o + d) = a0;
+                *(serce_vec_t *)(o + d + SERCE_VEC_W) = a1;
+                *(serce_vec_t *)(o + d + 2 * SERCE_VEC_W) = a2;
+            }
+            for (; d + 2 * SERCE_VEC_W <= hd; d += 2 * SERCE_VEC_W) {
+                serce_vec_t a0 = {0}, a1 = {0};
+                const float *vp = v_base + d;
+                for (int m = 0; m < len; m++, vp += stride) {
+                    const float pm = p_base[m];
+                    a0 += pm * *(const serce_vec_t *)vp;
+                    a1 += pm * *(const serce_vec_t *)(vp + SERCE_VEC_W);
+                }
+                *(serce_vec_t *)(o + d) = a0;
+                *(serce_vec_t *)(o + d + SERCE_VEC_W) = a1;
+            }
+            for (; d + SERCE_VEC_W <= hd; d += SERCE_VEC_W) {
+                serce_vec_t a0 = {0};
+                const float *vp = v_base + d;
+                for (int m = 0; m < len; m++, vp += stride) a0 += p_base[m] * *(const serce_vec_t *)vp;
+                *(serce_vec_t *)(o + d) = a0;
+            }
+            for (; d + 4 <= hd; d += 4) {
+                v4 a0 = {0};
+                const float *vp = v_base + d;
+                for (int m = 0; m < len; m++, vp += stride) a0 += p_base[m] * *(const v4 *)vp;
+                *(v4 *)(o + d) = a0;
+            }
+            for (; d < hd; d++) {
+                float a0 = 0.0f;
+                const float *vp = v_base + d;
+                for (int m = 0; m < len; m++, vp += stride) a0 += p_base[m] * *vp;
+                o[d] = a0;
             }
 #endif
         }

@@ -43,6 +43,8 @@ typedef struct { /* LoopedSWADecoderBlock without FiLM, its LoRA merged per loop
 struct serce_asr {
     unsigned char *data; /* the weight file; every tensor points into it */
     const float *mel_fb, *window, *sub1_w, *sub1_b, *sub2_w, *sub2_b, *embed;
+    int mel_idx[N_BINS][2], mel_sparse;
+    float mel_w[N_BINS][2];
     linear_t inp, out, inter_proj, inter_proj0, inter_proj1, enc_proj, pred_proj, tr_out;
     enc_block_t first, bridge, last;
     int d, heads, ffn, loops, pred_dim, pred_loops, vocab, inter_bottle, has_bridge;
@@ -134,9 +136,34 @@ serce_asr *serce_asr_load(const char *path, char *err, size_t errlen) {
     if (!a->bpe_buf)
         for (int i = 0; i < a->vocab && i < BI_CHAR_VOCAB; i++) a->pieces[i] = CHARS[i];
     a->mel_fb = need(&L, "mel_fb", 2, N_BINS, N_MELS, 0);
+    if (!L.failed && a->mel_fb) {
+        int sparse = 1;
+        for (int k = 0; k < N_BINS && sparse; k++) {
+            int taps = 0;
+            for (int b = 0; b < N_MELS; b++) {
+                const float w = a->mel_fb[(size_t)k * N_MELS + b];
+                if (w != 0.0f) {
+                    if (taps >= 2) {
+                        sparse = 0;
+                        break;
+                    }
+                    a->mel_idx[k][taps] = b;
+                    a->mel_w[k][taps++] = w;
+                }
+            }
+            for (; taps < 2; taps++) a->mel_idx[k][taps] = 0, a->mel_w[k][taps] = 0.0f;
+        }
+        a->mel_sparse = sparse;
+    }
     a->window = need(&L, "mel_window", 1, WIN, 0, 0);
     a->sub1_w = need(&L, "sub1.w", 3, 9, 1, SUB), a->sub1_b = need(&L, "sub1.b", 1, SUB, 0, 0); /* (kh * kw, in, out) */
-    a->sub2_w = need(&L, "sub2.w", 3, 9, SUB, SUB), a->sub2_b = need(&L, "sub2.b", 1, SUB, 0, 0);
+    float *sub2_w = need(&L, "sub2.w", 3, 9, SUB, SUB);
+    if (!L.failed && sub2_w && pack_w_inplace(sub2_w, 9 * SUB, SUB) != 0) {
+        snprintf(L.err, L.errlen, "out of memory");
+        L.failed = 1;
+    }
+    a->sub2_w = sub2_w;
+    a->sub2_b = need(&L, "sub2.b", 1, SUB, 0, 0);
     get_linear(&L, &a->inp, "inp", SUB * 20, a->d);
     get_enc_block(&L, &a->first, "first", a->d, KERNEL, a->ffn);
     get_looped(&L, &a->looped, "looped", a->d, a->loops);
@@ -202,9 +229,17 @@ static int features(const serce_asr *a, const float *pcm, size_t n, int F, float
         fftwf_execute_dft_r2c(a->fft, frame, spec);
         float *m = feats + (size_t)t * N_MELS;
         memset(m, 0, sizeof(float) * N_MELS);
-        for (int k = 0; k < N_BINS; k++) {
-            const float pw = spec[k][0] * spec[k][0] + spec[k][1] * spec[k][1], *fb = a->mel_fb + (size_t)k * N_MELS;
-            for (int b = 0; b < N_MELS; b++) m[b] += pw * fb[b];
+        if (a->mel_sparse) {
+            for (int k = 0; k < N_BINS; k++) {
+                const float pw = spec[k][0] * spec[k][0] + spec[k][1] * spec[k][1];
+                m[a->mel_idx[k][0]] += pw * a->mel_w[k][0];
+                m[a->mel_idx[k][1]] += pw * a->mel_w[k][1];
+            }
+        } else {
+            for (int k = 0; k < N_BINS; k++) {
+                const float pw = spec[k][0] * spec[k][0] + spec[k][1] * spec[k][1], *fb = a->mel_fb + (size_t)k * N_MELS;
+                for (int b = 0; b < N_MELS; b++) m[b] += pw * fb[b];
+            }
         }
         for (int b = 0; b < N_MELS; b++) m[b] = logf(m[b] + 1e-6f);
     }
@@ -240,25 +275,78 @@ static void front_end(const serce_asr *a, const float *feats, int F, int T, floa
                     for (int o = 0; o < SUB; o++) y[o] += v * w[o];
                 }
             }
-            for (int o = 0; o < SUB; o++) y[o] = gelu(y[o]);
         }
-    float acc[SUB];
-    for (int t = 0; t < T; t++)
-        for (int f = 0; f < 20; f++) {
-            memcpy(acc, a->sub2_b, sizeof acc);
-            for (int kh = 0; kh < 3; kh++) {
-                const int r = t + kh - 1;
-                if (r < 0 || r >= T) continue;
-                for (int kw = 0; kw < 3; kw++) {
-                    const int c = 2 * f + kw - 1;
-                    if (c < 0 || c >= 40) continue;
-                    const float *v = s1 + ((size_t)r * 40 + c) * SUB, *w = a->sub2_w + (size_t)(kh * 3 + kw) * SUB * SUB;
-                    for (int i = 0; i < SUB; i++)
-                        for (int o = 0; o < SUB; o++) acc[o] += v[i] * w[i * SUB + o];
+    gelu_all(s1, (size_t)T * 40 * SUB);
+    enum { SUB2_IN = 9 * SUB, SUB2_BLK = 2 };
+    float *patch = malloc(sizeof(float) * SUB2_BLK * 20 * SUB2_IN);
+    float *acc = malloc(sizeof(float) * SUB2_BLK * 20 * SUB);
+    if (patch && acc) {
+        for (int t0 = 0; t0 < T; t0 += SUB2_BLK) {
+            const int bn = T - t0 < SUB2_BLK ? T - t0 : SUB2_BLK;
+            const int rows = bn * 20;
+            for (int b = 0; b < bn; b++) {
+                const int t = t0 + b;
+                for (int f = 0; f < 20; f++) {
+                    float *dst = patch + (size_t)(b * 20 + f) * SUB2_IN;
+                    for (int kh = 0; kh < 3; kh++) {
+                        const int r = t + kh - 1;
+                        float *dk = dst + kh * 3 * SUB;
+                        if (r < 0 || r >= T) {
+                            memset(dk, 0, sizeof(float) * 3 * SUB);
+                            continue;
+                        }
+                        const float *sr = s1 + (size_t)r * 40 * SUB;
+                        const int c0 = 2 * f - 1;
+                        if (c0 >= 0 && c0 + 3 <= 40) {
+                            memcpy(dk, sr + (size_t)c0 * SUB, sizeof(float) * 3 * SUB);
+                        } else {
+                            for (int kw = 0; kw < 3; kw++) {
+                                const int c = c0 + kw;
+                                if (c >= 0 && c < 40)
+                                    memcpy(dk + kw * SUB, sr + (size_t)c * SUB, sizeof(float) * SUB);
+                                else
+                                    memset(dk + kw * SUB, 0, sizeof(float) * SUB);
+                            }
+                        }
+                    }
                 }
             }
-            for (int o = 0; o < SUB; o++) s2[(size_t)t * SUB * 20 + o * 20 + f] = gelu(acc[o]);
+            linear_packed_add(a->sub2_w, SUB2_IN, 0, SUB2_IN, SUB, patch, rows, acc, a->sub2_b, 0);
+            gelu_all(acc, (size_t)rows * SUB);
+            for (int b = 0; b < bn; b++) {
+                float *dst = s2 + (size_t)(t0 + b) * SUB * 20;
+                for (int f = 0; f < 20; f++) {
+                    const float *ar = acc + (size_t)(b * 20 + f) * SUB;
+                    for (int o = 0; o < SUB; o++) dst[o * 20 + f] = ar[o];
+                }
+            }
         }
+    } else {
+        float row[SUB2_IN], out[SUB];
+        for (int t = 0; t < T; t++)
+            for (int f = 0; f < 20; f++) {
+                for (int kh = 0; kh < 3; kh++) {
+                    const int r = t + kh - 1;
+                    float *dk = row + kh * 3 * SUB;
+                    if (r < 0 || r >= T) {
+                        memset(dk, 0, sizeof(float) * 3 * SUB);
+                        continue;
+                    }
+                    const float *sr = s1 + (size_t)r * 40 * SUB;
+                    for (int kw = 0; kw < 3; kw++) {
+                        const int c = 2 * f + kw - 1;
+                        if (c >= 0 && c < 40)
+                            memcpy(dk + kw * SUB, sr + (size_t)c * SUB, sizeof(float) * SUB);
+                        else
+                            memset(dk + kw * SUB, 0, sizeof(float) * SUB);
+                    }
+                }
+                linear_packed_add(a->sub2_w, SUB2_IN, 0, SUB2_IN, SUB, row, 1, out, a->sub2_b, 0);
+                gelu_all(out, SUB);
+                for (int o = 0; o < SUB; o++) s2[(size_t)t * SUB * 20 + o * 20 + f] = out[o];
+            }
+    }
+    free(patch), free(acc);
     linear(&a->inp, s2, T, x);
 }
 
@@ -316,10 +404,18 @@ static void encoder(const serce_asr *a, float *x, int T, scratch_t *s) {
             layer_norm(&a->norm, x, T, s->h);
             linear(&a->out, s->h, T, s->big);
             for (int t = 0; t < T; t++) {
-                float *p = s->big + (size_t)t * a->vocab, best = p[0], sum = 0.0f;
+                float *p = s->big + (size_t)t * a->vocab;
+#ifdef SERCE_SCALAR_KERNEL
+                float best = p[0], sum = 0.0f;
                 for (int k = 1; k < a->vocab; k++) best = p[k] > best ? p[k] : best;
-                for (int k = 0; k < a->vocab; k++) sum += (p[k] = expf(p[k] - best));
-                for (int k = 0; k < a->vocab; k++) p[k] /= sum;
+                for (int k = 0; k < a->vocab; k++) sum += (p[k] = expf_nn(p[k] - best));
+                const float inv_sum = 1.0f / sum;
+#else
+                const float best = max_f32(p, a->vocab);
+                for (int k = 0; k < a->vocab; k++) p[k] = expf_neg_nn(p[k] - best);
+                const float inv_sum = 1.0f / sum_f32(p, a->vocab);
+#endif
+                for (int k = 0; k < a->vocab; k++) p[k] *= inv_sum;
             }
             if (a->inter_bottle) {
                 linear(&a->inter_proj0, s->big, T, s->qkv);
@@ -395,9 +491,10 @@ static int transducer(const serce_asr *a, const float *enc, int T, scratch_t *s,
     const int P = a->pred_dim, frames = (T + 1) / 2, cap = frames * MAX_SYMBOLS;
     float *e = malloc(sizeof(float) * (size_t)T * P);
     float *scores = malloc(sizeof(float) * BEAM * (size_t)a->vocab);
+    float *logits = malloc(sizeof(float) * BEAM * (size_t)a->vocab);
     hypothesis_t *paths = calloc(2 * BEAM, sizeof *paths);
     uint16_t *ids = malloc(2 * BEAM * (size_t)cap * sizeof(uint16_t));
-    if (!e || !scores || !paths || !ids) return free(e), free(scores), free(paths), free(ids), -1;
+    if (!e || !scores || !logits || !paths || !ids) return free(e), free(scores), free(logits), free(paths), free(ids), -1;
     linear(&a->enc_proj, enc, T, e);
     for (int t = 0; t < frames; t++) /* average pairs in place, zero padding an odd final frame */
         for (int c = 0; c < P; c++)
@@ -408,7 +505,8 @@ static int transducer(const serce_asr *a, const float *enc, int T, scratch_t *s,
     cur->ids = ids;
     predict(a, cur, 0, s); /* blank is the start symbol */
     for (int step = 0; step < frames + cap; step++) {
-        int active = 0;
+        int active = 0, act_idx[BEAM];
+        float H[BEAM * MAX_PRED];
         for (int i = 0; i < count; i++) {
             const hypothesis_t *b = &cur[i];
             float *v = scores + i * a->vocab;
@@ -417,30 +515,58 @@ static int transducer(const serce_asr *a, const float *enc, int T, scratch_t *s,
                 for (int j = 1; j < a->vocab; j++) v[j] = -INFINITY;
                 continue;
             }
-            active++;
-            float h[MAX_PRED];
-            for (int c = 0; c < P; c++) h[c] = tanhf(e[b->frame * P + c] + b->pred[c]);
-            linear(&a->tr_out, h, 1, v);
-            const float peak = v[argmax(v, a->vocab)];
-            float sum = 0;
-            for (int j = 0; j < a->vocab; j++) sum += expf(v[j] - peak);
-            const float norm = peak + logf(sum);
-            for (int j = 0; j < a->vocab; j++)
-                v[j] = j && b->emitted == MAX_SYMBOLS ? -INFINITY : b->score + (v[j] - norm);
+            float *h = H + (size_t)active * P;
+            const float *ef = e + (size_t)b->frame * P;
+            for (int c = 0; c < P; c++) h[c] = tanhf(ef[c] + b->pred[c]);
+            act_idx[active++] = i;
         }
         if (!active) break;
+        linear(&a->tr_out, H, active, logits);
+        for (int k = 0; k < active; k++) {
+            const int i = act_idx[k];
+            const hypothesis_t *b = &cur[i];
+            float *lv = logits + (size_t)k * a->vocab, *v = scores + (size_t)i * a->vocab;
+#ifdef SERCE_SCALAR_KERNEL
+            float peak = lv[0], sum = 0.0f;
+            for (int j = 1; j < a->vocab; j++)
+                if (lv[j] > peak) peak = lv[j];
+            for (int j = 0; j < a->vocab; j++) sum += (v[j] = expf_nn(lv[j] - peak));
+#else
+            const float peak = max_f32(lv, a->vocab);
+            for (int j = 0; j < a->vocab; j++) v[j] = expf_neg_nn(lv[j] - peak);
+            const float sum = sum_f32(v, a->vocab);
+#endif
+            const float norm = peak + logf(sum);
+            for (int j = 0; j < a->vocab; j++)
+                v[j] = j && b->emitted == MAX_SYMBOLS ? -INFINITY : b->score + (lv[j] - norm);
+        }
         merge_prefixes(cur, count, a->vocab, scores);
-        int kept = 0;
-        for (; kept < BEAM; kept++) {
-            const int best = argmax(scores, count * a->vocab), id = best % a->vocab;
-            if (!isfinite(scores[best])) break;
-            hypothesis_t *b = &next[kept];
+        float top_val[BEAM];
+        int top_idx[BEAM], kept = 0;
+        const int total = count * a->vocab;
+        float cutoff = -INFINITY;
+        for (int idx = 0; idx < total; idx++) {
+            const float val = scores[idx];
+            if (!isfinite(val)) continue;
+            if (kept == BEAM && val <= cutoff) continue;
+            int pos = kept < BEAM ? kept++ : BEAM - 1;
+            while (pos > 0 && val > top_val[pos - 1]) {
+                top_val[pos] = top_val[pos - 1];
+                top_idx[pos] = top_idx[pos - 1];
+                pos--;
+            }
+            top_val[pos] = val;
+            top_idx[pos] = idx;
+            if (kept == BEAM) cutoff = top_val[BEAM - 1];
+        }
+        for (int k = 0; k < kept; k++) {
+            const int best = top_idx[k], id = best % a->vocab;
+            hypothesis_t *b = &next[k];
             *b = cur[best / a->vocab];
             uint16_t *dst = ids + (size_t)(b - paths) * cap;
             memcpy(dst, b->ids, (size_t)b->len * sizeof(uint16_t));
             b->ids = dst;
-            b->score = scores[best];
-            scores[best] = -INFINITY;
+            b->score = top_val[k];
             if (id) {
                 b->ids[b->len++] = (uint16_t)id;
                 b->emitted++;
@@ -450,7 +576,7 @@ static int transducer(const serce_asr *a, const float *enc, int T, scratch_t *s,
                 b->emitted = 0;
             }
         }
-        if (!kept) return free(e), free(scores), free(paths), free(ids), -1;
+        if (!kept) return free(e), free(scores), free(logits), free(paths), free(ids), -1;
         count = kept;
         hypothesis_t *tmp = cur;
         cur = next, next = tmp;
@@ -461,7 +587,7 @@ static int transducer(const serce_asr *a, const float *enc, int T, scratch_t *s,
         if (a->bpe_buf && out->len == 0 && piece[0] == ' ') piece++;
         rc = str_add(out, piece);
     }
-    free(e), free(scores), free(paths), free(ids);
+    free(e), free(scores), free(logits), free(paths), free(ids);
     return rc;
 }
 

@@ -980,12 +980,10 @@ serce_model *serce_load(const char *path, char *err, size_t errlen) {
         get_linear(&L, &m->voc_out, "voc.out", VOC, VOC_OUT);
         interp = need(&L, "voc.env_interp", 2, N_FREQ, N_ENV, 0);
         float *mp = need(&L, "voc.env_minphase", 2, N_ENV, N_FREQ, 0);
-#ifdef SERCE_SCALAR_KERNEL
-        if (!L.failed && mp && pack_w4_inplace(mp, N_ENV, N_FREQ) != 0) {
+        if (!L.failed && mp && pack_w_inplace(mp, N_ENV, N_FREQ) != 0) {
             snprintf(L.err, L.errlen, "out of memory");
             L.failed = 1;
         }
-#endif
         m->env_minphase = mp;
     }
     mel_flow_load(&L, &m->mel);
@@ -1087,10 +1085,8 @@ static void var_pred(const var_pred_t *v, const float *x, int T, float *out, scr
 
 static void dec_loop(const serce_model *m, int l, const float *spk_bn, float *x, int F, scratch_t *s) {
     const size_t n = (size_t)F * DEC;
-    float film[2 * DEC];
+    float film[2 * DEC], g_eff[DEC], b_eff[DEC];
     linear(&m->dec_film[l], spk_bn, 1, film);
-#ifdef SERCE_SCALAR_KERNEL
-    float g_eff[DEC], b_eff[DEC];
     for (int c = 0; c < DEC; c++) {
         const float f = 1.0f + film[c];
         g_eff[c] = m->dec_norm1.g[c] * f;
@@ -1098,11 +1094,6 @@ static void dec_loop(const serce_model *m, int l, const float *spk_bn, float *x,
     }
     const norm_t fused = {.g = g_eff, .b = b_eff, .dim = DEC};
     layer_norm(&fused, x, F, s->h);
-#else
-    layer_norm(&m->dec_norm1, x, F, s->h);
-    for (int t = 0; t < F; t++)
-        for (int c = 0; c < DEC; c++) s->h[t * DEC + c] = s->h[t * DEC + c] * (1.0f + film[c]) + film[DEC + c];
-#endif
     linear(&m->dec_qkv[l], s->h, F, s->qkv);
     rope_qk(s->qkv, F, 3 * DEC, DEC, HEADS);
     attention(s->qkv, F, DEC, HEADS, WINDOW_HALF, WINDOW_HALF, s->att, s->scores);
@@ -1256,6 +1247,7 @@ int serce_set_word_gap(serce_model *m, int milliseconds) {
 
 int serce_bilingual(const serce_model *m) { return m->lexicon != NULL; }
 
+#ifdef SERCE_SCALAR_KERNEL
 static inline float harmonic_sample(float f, double *cyc) {
     const float two_pi = (float)(2.0 * M_PI), inv_sr = 1.0f / (float)SERCE_SR, inv_norm = 1.0f / HARMONIC_NORM;
     double c = *cyc + (double)(f * inv_sr);
@@ -1275,12 +1267,36 @@ static inline float harmonic_sample(float f, double *cyc) {
                                             : top - theta * theta * top * (top + 1.0f) * (2.0f * top + 1.0f) / 12.0f;
     return (pulses + (n_h - top) * (cs * half_cos - sn * half_sin)) * sqrtf(f) * inv_norm;
 }
+#endif
 
 /* Band-limited pulse train following the per-frame F0 sample by sample (harmonic_source in main.py), over the
  * padded span frames need: (F - 1) * hop + 1 interpolated samples, replicated n_fft/2 left and n_fft/2 - 1 right. */
+#ifndef SERCE_SCALAR_KERNEL
+static inline void harmonic_flush(float *dst, const float *f_buf, const float *th_buf, const float *top_buf,
+                                  const float *nh_buf, float *th_half, float *th_top, float *hs_arr, float *hc_arr,
+                                  float *sn_arr, float *cs_arr, int cnt) {
+    const float inv_norm = 1.0f / HARMONIC_NORM;
+    for (int k = 0; k < cnt; k++) {
+        th_half[k] = 0.5f * th_buf[k];
+        th_top[k] = (top_buf[k] + 0.5f) * th_buf[k];
+    }
+    sin_cos_arr(th_half, hs_arr, hc_arr, cnt);
+    sin_cos_arr(th_top, sn_arr, cs_arr, cnt);
+    for (int k = 0; k < cnt; k++) {
+        const float half_sin = hs_arr[k], half_cos = hc_arr[k], sn = sn_arr[k], cs = cs_arr[k];
+        const float theta = th_buf[k], top = top_buf[k], n_h = nh_buf[k], f = f_buf[k];
+        const float den = 2.0f * half_sin;
+        const float pulses = fabsf(den) > 1e-4f ? sn / den - 0.5f
+                                                : top - theta * theta * top * (top + 1.0f) * (2.0f * top + 1.0f) / 12.0f;
+        dst[k] = (pulses + (n_h - top) * (cs * half_cos - sn * half_sin)) * sqrtf(f) * inv_norm;
+    }
+}
+#endif
+
 static void harmonic_source(const float *f0, int F, float *src) {
     double cyc = 0.0;
     int s = 0;
+#ifdef SERCE_SCALAR_KERNEL
     for (int k = 0; k < N_FFT / 2; k++) src[s++] = harmonic_sample(f0[0], &cyc);
     const float inv_hop = 1.0f / (float)SERCE_HOP;
     for (int t = 0; t < F - 1; t++) {
@@ -1292,6 +1308,48 @@ static void harmonic_source(const float *f0, int F, float *src) {
     }
     const float f_end = f0[F - 1];
     for (int k = 0; k < N_FFT / 2; k++) src[s++] = harmonic_sample(f_end, &cyc);
+#else
+    enum { CHUNK = 64 };
+    const float two_pi = (float)(2.0 * M_PI), inv_sr = 1.0f / (float)SERCE_SR;
+    float f_buf[CHUNK], th_buf[CHUNK], top_buf[CHUNK], nh_buf[CHUNK];
+    float th_half[CHUNK], th_top[CHUNK], hs_arr[CHUNK], hc_arr[CHUNK], sn_arr[CHUNK], cs_arr[CHUNK];
+    int cnt = 0, out = 0;
+#define PUSH_H(fval)                                                                                                           \
+    do {                                                                                                                       \
+        const float f_ = (fval);                                                                                               \
+        double c_ = cyc + (double)(f_ * inv_sr);                                                                               \
+        if (c_ > 0.5) c_ -= 1.0;                                                                                               \
+        cyc = c_;                                                                                                              \
+        const float inv_f_ = 1.0f / f_;                                                                                        \
+        const float h1_ = 11500.0f * inv_f_, h2_ = (0.5f * SERCE_SR) * inv_f_ - 1.0f;                                          \
+        float nh_ = h1_ < h2_ ? h1_ : h2_;                                                                                     \
+        if (nh_ < 1.0f) nh_ = 1.0f;                                                                                            \
+        f_buf[cnt] = f_;                                                                                                       \
+        th_buf[cnt] = two_pi * (float)c_;                                                                                      \
+        nh_buf[cnt] = nh_;                                                                                                     \
+        top_buf[cnt] = (float)(int)nh_;                                                                                        \
+        if (++cnt == CHUNK) {                                                                                                  \
+            harmonic_flush(src + out, f_buf, th_buf, top_buf, nh_buf, th_half, th_top, hs_arr, hc_arr, sn_arr, cs_arr, cnt);   \
+            out += cnt;                                                                                                        \
+            cnt = 0;                                                                                                           \
+        }                                                                                                                      \
+    } while (0)
+    for (int k = 0; k < N_FFT / 2; k++) PUSH_H(f0[0]);
+    const float inv_hop = 1.0f / (float)SERCE_HOP;
+    for (int t = 0; t < F - 1; t++) {
+        const float f_lo = f0[t], f_hi = f0[t + 1];
+        for (int k = 0; k < SERCE_HOP; k++) {
+            const float lam = (float)k * inv_hop;
+            PUSH_H(f_lo * (1.0f - lam) + f_hi * lam);
+        }
+    }
+    const float f_end = f0[F - 1];
+    for (int k = 0; k < N_FFT / 2; k++) PUSH_H(f_end);
+#undef PUSH_H
+    if (cnt > 0)
+        harmonic_flush(src + out, f_buf, th_buf, top_buf, nh_buf, th_half, th_top, hs_arr, hc_arr, sn_arr, cs_arr, cnt);
+    (void)s;
+#endif
 }
 
 /* A frame's F0 in Hz. Not fused into one multiply-add: rounding otherwise than PyTorch adds up in the pulses' phase. */
@@ -1315,18 +1373,22 @@ int serce_vocode(const serce_model *m, const float *o, int F, uint64_t *rng, flo
     for (int t = 0; t < F; t++) f0[t] = frame_f0(o + (size_t)t * VOC_OUT);
     harmonic_source(f0, F, src);
     if (n_out > 0) memset(wav, 0, sizeof(float) * (size_t)n_out);
-#ifdef SERCE_SCALAR_KERNEL
     enum { BATCH = 32 }; /* larger batch halves env_minphase DRAM reads; fused zero-init removes memset */
+#ifdef SERCE_SCALAR_KERNEL
     float *phis = malloc(sizeof(float) * BATCH * N_FREQ);
+#else
+    float *phis = malloc(sizeof(float) * (BATCH + 10) * N_FREQ);
+#endif
     if (!phis) {
         free(f0), free(src), fftwf_free(frame), fftwf_free(spec);
         return -1;
     }
-#else
-    enum { BATCH = 16 }; /* frames whose phases are computed together: the matrix is too large to reread for each */
-    float phis[BATCH * N_FREQ];
-#endif
     float log_env[BATCH][N_ENV];
+#ifndef SERCE_SCALAR_KERNEL
+    float *env_b = phis + (size_t)BATCH * N_FREQ;
+    float *ap_b = env_b + N_FREQ, *mag_a = ap_b + N_FREQ, *a_arr = mag_a + N_FREQ, *coh_a = a_arr + N_FREQ;
+    float *p_sn = coh_a + N_FREQ, *p_cs = p_sn + N_FREQ, *n_ph = p_cs + N_FREQ, *n_sn = n_ph + N_FREQ, *n_cs = n_sn + N_FREQ;
+#endif
     for (int t = 0; t < F; t++) {
         const float *ot = o + (size_t)t * VOC_OUT;
 #if defined(SERCE_SCALAR_KERNEL) && defined(__arm__) && defined(__ARM_FP) && !defined(__ARM_NEON) && !defined(__thumb__)
@@ -1343,15 +1405,11 @@ int serce_vocode(const serce_model *m, const float *o, int F, uint64_t *rng, flo
                     float v = ot[r * VOC_OUT + b];
                     log_env[r][b] = v < -10.0f ? -10.0f : v > 6.0f ? 6.0f : v;
                 }
-#ifdef SERCE_SCALAR_KERNEL
             linear_packed_zero(m->env_minphase, N_ENV, 0, N_ENV, N_FREQ, log_env[0], rows, phis);
-#else
-            memset(phis, 0, sizeof(float) * (size_t)rows * N_FREQ);
-            linear_add(m->env_minphase, N_ENV, N_FREQ, log_env[0], rows, phis);
-#endif
         }
         const float *env = log_env[t % BATCH], *phi = phis + (size_t)(t % BATCH) * N_FREQ, *ap = ot + N_ENV + 2;
         const float voiced = sigmoid_nn(ot[N_ENV + 1]);
+#ifdef SERCE_SCALAR_KERNEL
         for (int k = 0; k < N_FREQ; k++) {
             const float mag = expf_nn(env[m->env_idx[k][0]] * m->env_w[k][0] + env[m->env_idx[k][1]] * m->env_w[k][1]);
             float c, sn;
@@ -1363,20 +1421,47 @@ int serce_vocode(const serce_model *m, const float *o, int F, uint64_t *rng, flo
             const float coh = sqrtf(d > 1e-6f ? d : 1e-6f);
             float n_re = 1.0f, n_im = 0.0f;
             if (rng) {
-#ifdef SERCE_SCALAR_KERNEL
                 const uint32_t u = rand24(rng);
                 const int ki = (int)(u >> 14);
                 const float r = (float)(u & 16383u) * (1.0f / 16384.0f), *tb = serce_sin_table + ki;
                 n_im = tb[0] + r * (tb[1] - tb[0]);
                 n_re = tb[SIN_STEPS / 4] + r * (tb[SIN_STEPS / 4 + 1] - tb[SIN_STEPS / 4]);
-#else
-                const float ph = 2.0f * (float)M_PI * rand01(rng);
-                sin_cos(ph, &n_im, &n_re);
-#endif
             }
             spec[k][0] = mag * (coh * h_re + a * n_re);
             spec[k][1] = mag * (coh * h_im + a * n_im);
         }
+#else
+        if (rng)
+            for (int k = 0; k < N_FREQ; k++) n_ph[k] = 2.0f * (float)M_PI * rand01(rng);
+        for (int k = 0; k < N_FREQ; k++) {
+            env_b[k] = env[m->env_idx[k][0]] * m->env_w[k][0] + env[m->env_idx[k][1]] * m->env_w[k][1];
+            ap_b[k] = ap[m->aper_idx[k][0]] * m->aper_w[k][0] + ap[m->aper_idx[k][1]] * m->aper_w[k][1];
+        }
+        for (int k = 0; k < N_FREQ; k++) mag_a[k] = expf_nn(env_b[k]);
+        for (int k = 0; k < N_FREQ; k++) {
+            const float a = 1.0f - voiced * (1.0f - sigmoid_nn(ap_b[k]));
+            a_arr[k] = a;
+            const float d = 1.0f - a * a;
+            coh_a[k] = sqrtf(d > 1e-6f ? d : 1e-6f);
+        }
+        sin_cos_arr(phi, p_sn, p_cs, N_FREQ);
+        if (rng) {
+            sin_cos_arr(n_ph, n_sn, n_cs, N_FREQ);
+            for (int k = 0; k < N_FREQ; k++) {
+                const float c = p_cs[k], sn = p_sn[k], mag = mag_a[k], coh = coh_a[k], a = a_arr[k];
+                const float h_re = spec[k][0] * c - spec[k][1] * sn, h_im = spec[k][0] * sn + spec[k][1] * c;
+                spec[k][0] = mag * (coh * h_re + a * n_cs[k]);
+                spec[k][1] = mag * (coh * h_im + a * n_sn[k]);
+            }
+        } else {
+            for (int k = 0; k < N_FREQ; k++) {
+                const float c = p_cs[k], sn = p_sn[k], mag = mag_a[k], coh = coh_a[k], a = a_arr[k];
+                const float h_re = spec[k][0] * c - spec[k][1] * sn, h_im = spec[k][0] * sn + spec[k][1] * c;
+                spec[k][0] = mag * (coh * h_re + a);
+                spec[k][1] = mag * (coh * h_im);
+            }
+        }
+#endif
         fftwf_execute_dft_c2r(m->inv, spec, frame);
         const int start = t * SERCE_HOP - N_FFT / 2;
         const int n0 = start < 0 ? -start : 0;
@@ -1390,9 +1475,7 @@ int serce_vocode(const serce_model *m, const float *o, int F, uint64_t *rng, flo
 #endif
         for (; n < n1; n++) wav[start + n] += frame[n] * m->win_synthesis[n];
     }
-#ifdef SERCE_SCALAR_KERNEL
     free(phis);
-#endif
     free(f0), free(src), fftwf_free(frame), fftwf_free(spec);
     return 0;
 }
