@@ -2,9 +2,10 @@
 
 A lightweight, CPU-first bilingual **Turkish–English** text-to-speech engine, speech recognizer, and zero-shot voice cloning runtime written in plain C11.
 
-- **Bilingual TTS (`serce.weights`, 12.7 MB)**: Turkish, English, and mid-sentence code-switching at 24 kHz with a Wavehax direct-mel vocoder (2.90M parameters total including the speaker encoder).
-- **Fast Turkish TTS (`serce --fast`, 7.6 MB)**: A Turkish-only model that runs at about 107× real time on one core.
-- **Bilingual ASR (`serce-asr.weights`, 20.7 MB)**: Distilled Conformer/transducer speech recognizer (16 kHz, 512-token BPE) for files, live microphone input, and HTTP uploads.
+- **Bilingual TTS (`serce.weights`, 12.7 MB / `serce-q.weights`, 7.0 MB)**: Turkish, English, and mid-sentence code-switching at 24 kHz with a Wavehax direct-mel vocoder (2.90M parameters total including the speaker encoder).
+- **Fast Turkish TTS (`serce --fast`, 7.6 MB / `tr/serce-tr-q.weights`, 3.9 MB)**: A Turkish-only model that runs over 300× real time (nearly 400× with `--quant`) on one desktop core.
+- **Bilingual ASR (`serce-asr.weights`, 20.7 MB / `serce-asr-q.weights`, 4.8 MB)**: Distilled Conformer/transducer speech recognizer (16 kHz, 512-token BPE) for files, live microphone input, and HTTP uploads.
+- **Quantized models (`--quant`)**: Mixed-precision `SERCEW02` weights (`serce-q.weights`, `tr/serce-tr-q.weights`, `serce-asr-q.weights`) cut total model size by **2.6×** and run **1.3×–1.7× faster** across AVX2, SSSE3, and SSE2 CPUs (with dedicated ARM64, ARMv7 NEON, and ARMv6 `SMLAD` kernels).
 - **Zero-shot Voice Cloning (`clone_voice.py`, 2.98 MB weights)**: Turns a few seconds of clean speech into a 124 KB `.bin` voice file usable directly by the C engine.
 - **OpenAI-compatible HTTP server (`serce serve`)**: Drop-in `/v1/audio/speech` and `/v1/audio/transcriptions` endpoints with streaming output.
 - **Automatic model download**: Fetches the latest model bundle directly from Hugging Face ([`aliemresenel/serce`](https://huggingface.co/aliemresenel/serce)) on first run.
@@ -21,7 +22,15 @@ Held-out v2 benchmarks (defaults: 8 Euler steps, guidance 1.6, sound temp 0.25, 
 
 ASR held-out FLEURS test WER (native C engine): **23.81% Turkish**, **37.79% English**.
 
-On a single core (`taskset -c 0`) of a Ryzen 5 5600H, bilingual TTS runs at **4.1×–4.9× real time** (`4.8×` on a 27 s paragraph). The fast Turkish model (`--fast`) runs at about **107× real time** on a 14 s paragraph.
+Single-core benchmarks on a Ryzen 5 5600H (9.1 s bilingual paragraph, 8.8 s fast Turkish paragraph, ASR on the 9.1 s clip):
+
+| ISA | Bilingual TTS (FP32 → `--quant`) | Fast Turkish TTS (FP32 → `--quant`) | Bilingual ASR (FP32 → `--quant`) |
+| --- | ---: | ---: | ---: |
+| AVX2 (GCC) | **10.3× → 14.2×** | **309× → 390×** | **108× → 159×** |
+| SSSE3 | **4.0× → 6.6×** | **131× → 202×** | **47× → 81×** |
+| SSE2 | **3.9× → 6.0×** | **129× → 184×** | **47× → 70×** |
+
+Quantized (`SERCEW02`) keeps ASR at **5/5 exact match** (`0.0000` avg CER vs FP32) and long-term spectral envelope bias around `0.39–0.56 dB`. You can convert your own `SERCEW01` weights with `scripts/quantize_weights.py`.
 
 ## Build from Source
 
@@ -64,16 +73,20 @@ cmake -B build && cmake --build build -j$(nproc)
 
 When cross-compiling, pass `-DSERCE_NATIVE=OFF` to disable `-march=native`.
 
-On a 32-bit Pi 1 or Zero (armv6l, one core, no NEON) use the fast Turkish model, `--fast`: the bilingual model is far slower than real time there.
+On 32-bit **Raspberry Pi 2/3/4 (ARMv7 with NEON)**, Serçe uses explicit NEON FP32 and INT8/INT6 kernels (if your OS defaults to VFP without NEON, configure with `cmake -B build -DCMAKE_C_FLAGS="-mfpu=neon"`).
+
+On a 32-bit **Pi 1 or Zero (ARMv6l, one core, no NEON)**, use the fast Turkish model (`--fast`). Before the quantized `SMLAD` kernels, optimized FP32 measured ~4 s for 6 s of `--fast` audio and ~2.4 min for 6 s of bilingual audio on a Pi 1 (down from 26 s and 9 min); quantized ARMv6/ARMv7 timings have not been benchmarked on hardware yet.
 
 ## Downloading Models
 
 By default, `serce` automatically downloads the latest files listed in `manifest.json` from Hugging Face into `~/.cache/serce/models` on first run (using `curl`).
 
 ```sh
-serce download                     # download TTS, built-in voices, and ASR
+serce download                     # download TTS, built-in voices, and ASR (FP32)
+serce download --quant             # download compact mixed-precision SERCEW02 models
 serce download --fast              # the fast Turkish model instead of the bilingual one, and ASR
-serce download --no-asr            # skip serce-asr.weights
+serce download --fast --quant      # compact quantized fast Turkish model and ASR
+serce download --no-asr            # skip ASR weights
 serce download --dir ./models      # custom directory
 serce download --force             # re-download existing files
 ```
@@ -122,6 +135,7 @@ cloned voices.
 Useful options:
 
 - `--fast`: the fast Turkish-only model.
+- `--quant`: use compact mixed-precision `SERCEW02` models (auto-downloads them when no `-m`/`-a` is given, or quantizes an explicit FP32 file on load).
 - `-v, --voice NAME`: built-in voice name or path to a `.bin` voice file.
 - `-s, --speed X`: playback speed (`0.25` to `4`, default `1.0`).
 - `-F, --format FMT`: `pcm`, `wav`, `mp3`, `opus`, `flac`.

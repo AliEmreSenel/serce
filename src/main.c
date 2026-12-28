@@ -29,11 +29,12 @@ static const char USAGE[] =
     "         are found. With SERCE_API_KEY set, /v1/* needs 'Authorization: Bearer <key>'.\n"
     "         --cors lets web pages from ORIGIN (http://localhost:3000, or '*' for any) call it.\n"
     "       serce voices [options]\n"
-    "       serce download [--repo OWNER/REPO] [--dir DIR] [--fast] [--no-asr] [--force]\n"
+    "       serce download [--repo OWNER/REPO] [--dir DIR] [--fast] [--quant] [--no-asr] [--force]\n"
     "         Downloads model files from Hugging Face (default: " SERCE_DEFAULT_REPO ").\n"
     "Options:\n"
     "      --fast           the fast Turkish-only model instead of the bilingual one (over 10x faster, own voices)\n"
-    "      --quant          quantize eligible layers on load (W6A7/W8A7, faster on CPUs with integer SIMD/SMLAD)\n"
+    "      --quant          use compact mixed-precision SERCEW02 models (auto-downloads them when no -m/-a is given,\n"
+    "                       or quantizes an explicit FP32 file on load)\n"
     "  -m, --model FILE     TTS weights ($SERCE_MODEL, else searches ./models, ., $SERCE_MODEL_DIR,\n"
     "                       ~/.cache/serce/models; auto-downloads from Hugging Face if missing)\n"
     "  -a, --asr FILE       ASR weights ($SERCE_ASR, else serce-asr.weights next to model or in cache)\n"
@@ -123,23 +124,30 @@ static int find_existing_tts(const char *name, char *buf, size_t len) {
     return 0;
 }
 
-static int find_existing_asr(const char *model_hint, char *buf, size_t len) {
+static int find_existing_asr(const char *model_hint, const char *asr_name, char *buf, size_t len) {
     if (model_hint && *model_hint) {
         const char *slash = strrchr(model_hint, '/');
-        snprintf(buf, len, "%.*sserce-asr.weights", slash ? (int)(slash - model_hint + 1) : 0, model_hint);
+        snprintf(buf, len, "%.*s%s", slash ? (int)(slash - model_hint + 1) : 0, model_hint, asr_name);
         if (access(buf, R_OK) == 0) return 1;
     }
     const char *env_dir = getenv("SERCE_MODEL_DIR");
     if (env_dir && *env_dir) {
-        snprintf(buf, len, "%s/serce-asr.weights", env_dir);
+        snprintf(buf, len, "%s/%s", env_dir, asr_name);
         if (access(buf, R_OK) == 0) return 1;
     }
-    if (access("models/serce-asr.weights", R_OK) == 0) return snprintf(buf, len, "models/serce-asr.weights"), 1;
-    if (access("serce-asr.weights", R_OK) == 0) return snprintf(buf, len, "serce-asr.weights"), 1;
+    snprintf(buf, len, "models/%s", asr_name);
+    if (access(buf, R_OK) == 0) return 1;
+    snprintf(buf, len, "%s", asr_name);
+    if (access(buf, R_OK) == 0) return 1;
     char dir[4000];
-    if (serce_default_model_dir(dir, sizeof dir) && strlen(dir) + sizeof "/serce-asr.weights" <= len) {
-        snprintf(buf, len, "%s/serce-asr.weights", dir);
-        if (access(buf, R_OK) == 0) return 1;
+    if (serce_default_model_dir(dir, sizeof dir)) {
+        const size_t dl = strlen(dir), al = strlen(asr_name);
+        if (dl + al + 2 <= len) {
+            memcpy(buf, dir, dl);
+            buf[dl] = '/';
+            memcpy(buf + dl + 1, asr_name, al + 1);
+            if (access(buf, R_OK) == 0) return 1;
+        }
     }
     return 0;
 }
@@ -300,7 +308,7 @@ int main(int argc, char **argv) {
         const char *repo = o.repo ? o.repo : serce_default_hf_repo();
         const char *dir = o.dir ? o.dir : serce_default_model_dir(dir_buf, sizeof dir_buf);
         if (!dir) return fprintf(stderr, "cannot determine model directory\n"), 1;
-        if (serce_download_models(repo, dir, o.fast, !o.no_asr, o.force, err, sizeof err) != 0)
+        if (serce_download_models(repo, dir, o.fast, o.quant, !o.no_asr, o.force, err, sizeof err) != 0)
             return fprintf(stderr, "download failed: %s\n", err), 1;
         fprintf(stderr, "Models ready in %s\n", dir);
         return 0;
@@ -309,15 +317,18 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "transcribe") || !strcmp(cmd, "listen")) {
         if (!strcmp(cmd, "transcribe") && first_arg >= argc) return fprintf(stderr, "transcribe: give audio files\n"), 2;
         const char *env_asr = getenv("SERCE_ASR");
+        const char *asr_name = o.quant ? SERCE_ASR_QUANT_WEIGHTS : "serce-asr.weights";
         const char *asr_path = o.asr ? o.asr : (env_asr && *env_asr ? env_asr : NULL);
         if (!asr_path) {
-            if (!find_existing_asr(o.model, asr_buf, sizeof asr_buf)) {
+            if (!find_existing_asr(o.model, asr_name, asr_buf, sizeof asr_buf)) {
                 if (!auto_download_allowed() || !serce_default_model_dir(dir_buf, sizeof dir_buf))
-                    return fprintf(stderr, "ASR weights not found; run 'serce download' or pass -a FILE\n"), 1;
+                    return fprintf(stderr, "ASR weights not found; run 'serce download%s' or pass -a FILE\n",
+                                   o.quant ? " --quant" : ""),
+                           1;
                 fprintf(stderr, "Model not found locally; downloading from %s into %s...\n", serce_default_hf_repo(), dir_buf);
-                if (serce_download_models(serce_default_hf_repo(), dir_buf, o.fast, 1, 0, err, sizeof err) != 0)
+                if (serce_download_models(serce_default_hf_repo(), dir_buf, o.fast, o.quant, 1, 0, err, sizeof err) != 0)
                     return fprintf(stderr, "download failed: %s\n", err), 1;
-                snprintf(asr_buf, sizeof asr_buf, "%s/serce-asr.weights", dir_buf);
+                snprintf(asr_buf, sizeof asr_buf, "%s/%s", dir_buf, asr_name);
             }
             asr_path = asr_buf;
         }
@@ -356,14 +367,18 @@ int main(int argc, char **argv) {
     }
 
     const char *env_model = getenv("SERCE_MODEL");
-    const char *tts_name = o.fast ? SERCE_FAST_WEIGHTS : "serce.weights";
+    const char *tts_name = o.fast ? (o.quant ? SERCE_FAST_QUANT_WEIGHTS : SERCE_FAST_WEIGHTS)
+                                  : (o.quant ? SERCE_QUANT_WEIGHTS : "serce.weights");
     const char *model_path = o.model ? o.model : (!o.fast && env_model && *env_model ? env_model : NULL);
     if (!model_path) {
         if (!find_existing_tts(tts_name, model_buf, sizeof model_buf)) {
             if (!auto_download_allowed() || !serce_default_model_dir(dir_buf, sizeof dir_buf))
-                return free(text), fprintf(stderr, "TTS weights not found; run 'serce download' or pass -m FILE\n"), 1;
+                return free(text), fprintf(stderr, "TTS weights not found; run 'serce download%s%s' or pass -m FILE\n",
+                                           o.fast ? " --fast" : "", o.quant ? " --quant" : ""),
+                       1;
             fprintf(stderr, "Model not found locally; downloading from %s into %s...\n", serce_default_hf_repo(), dir_buf);
-            if (serce_download_models(serce_default_hf_repo(), dir_buf, o.fast, !strcmp(cmd, "serve"), 0, err, sizeof err) != 0)
+            if (serce_download_models(serce_default_hf_repo(), dir_buf, o.fast, o.quant, !strcmp(cmd, "serve"), 0, err,
+                                      sizeof err) != 0)
                 return free(text), fprintf(stderr, "download failed: %s\n", err), 1;
             snprintf(model_buf, sizeof model_buf, "%s/%s", dir_buf, tts_name);
         }
@@ -387,8 +402,11 @@ int main(int argc, char **argv) {
         struct stat st;
         const char *key = getenv("SERCE_API_KEY");
         const char *env_asr = getenv("SERCE_ASR");
+        const char *asr_name = o.quant ? SERCE_ASR_QUANT_WEIGHTS : "serce-asr.weights";
         const char *asr_path = o.asr ? o.asr : (env_asr && *env_asr ? env_asr : NULL);
-        if (!asr_path && find_existing_asr(model_path, asr_buf, sizeof asr_buf)) asr_path = asr_buf;
+        if (!asr_path && (find_existing_asr(model_path, asr_name, asr_buf, sizeof asr_buf) ||
+                          (o.quant && find_existing_asr(model_path, "serce-asr.weights", asr_buf, sizeof asr_buf))))
+            asr_path = asr_buf;
         serce_asr *a = NULL;
         if (asr_path && (o.asr || (env_asr && *env_asr) || access(asr_path, R_OK) == 0) &&
             !(a = serce_asr_load(asr_path, err, sizeof err)))

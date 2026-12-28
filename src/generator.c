@@ -728,36 +728,34 @@ static void ref_block(const ref_block_t *b, const float *x, int T, int F, float 
         }
 #else
         if (ch >= SERCE_VEC_W && (ch % SERCE_VEC_W) == 0) {
-            for (int c0 = 0; c0 < ch; c0 += 16) {
-                if (F >= 7) {
-                    for (int sub = 0; sub < 16 && c0 + sub < ch; sub += SERCE_VEC_W) {
-                        const int cc = c0 + sub;
+            if (F >= 7) {
+                for (int f = 0; f < 3; f++)
+                    for (int cc = 0; cc < ch; cc += SERCE_VEC_W) {
                         const float *wc = b->dw + (size_t)(cc / SERCE_VEC_W) * 49 * SERCE_VEC_W;
-                        for (int f = 0; f < 3; f++) dw7_pixel_vec(wc, x, F, ch, t, f, cc, s0, s1, 3 - f, 7, d);
+                        dw7_pixel_vec(wc, x, F, ch, t, f, cc, s0, s1, 3 - f, 7, d);
                     }
-                    for (int f0 = 3; f0 < F - 3; f0 += 36) {
-                        const int f1 = f0 + 36 < F - 3 ? f0 + 36 : F - 3;
-                        for (int sub = 0; sub < 16 && c0 + sub < ch; sub += SERCE_VEC_W) {
-                            const int cc = c0 + sub;
-                            const float *wc = b->dw + (size_t)(cc / SERCE_VEC_W) * 49 * SERCE_VEC_W;
-                            int f = f0;
-                            for (; f + 6 <= f1; f += 6) dw7_strip6_vec(wc, x, F, ch, t, f, cc, s0, s1, d);
-                            for (; f < f1; f++) dw7_pixel_vec(wc, x, F, ch, t, f, cc, s0, s1, 0, 7, d);
-                        }
-                    }
-                    for (int sub = 0; sub < 16 && c0 + sub < ch; sub += SERCE_VEC_W) {
-                        const int cc = c0 + sub;
+                int f = 3;
+                for (; f + 6 <= F - 3; f += 6)
+                    for (int cc = 0; cc < ch; cc += SERCE_VEC_W) {
                         const float *wc = b->dw + (size_t)(cc / SERCE_VEC_W) * 49 * SERCE_VEC_W;
-                        for (int f = F - 3; f < F; f++) dw7_pixel_vec(wc, x, F, ch, t, f, cc, s0, s1, 0, F - f + 3, d);
+                        dw7_strip6_vec(wc, x, F, ch, t, f, cc, s0, s1, d);
                     }
-                } else {
-                    for (int sub = 0; sub < 16 && c0 + sub < ch; sub += SERCE_VEC_W) {
-                        const int cc = c0 + sub;
+                for (; f < F - 3; f++)
+                    for (int cc = 0; cc < ch; cc += SERCE_VEC_W) {
                         const float *wc = b->dw + (size_t)(cc / SERCE_VEC_W) * 49 * SERCE_VEC_W;
-                        for (int f = 0; f < F; f++) {
-                            const int j0 = f < 3 ? 3 - f : 0, j1 = F - f + 3 < 7 ? F - f + 3 : 7;
-                            dw7_pixel_vec(wc, x, F, ch, t, f, cc, s0, s1, j0, j1, d);
-                        }
+                        dw7_pixel_vec(wc, x, F, ch, t, f, cc, s0, s1, 0, 7, d);
+                    }
+                for (int f2 = F - 3; f2 < F; f2++)
+                    for (int cc = 0; cc < ch; cc += SERCE_VEC_W) {
+                        const float *wc = b->dw + (size_t)(cc / SERCE_VEC_W) * 49 * SERCE_VEC_W;
+                        dw7_pixel_vec(wc, x, F, ch, t, f2, cc, s0, s1, 0, F - f2 + 3, d);
+                    }
+            } else {
+                for (int f = 0; f < F; f++) {
+                    const int j0 = f < 3 ? 3 - f : 0, j1 = F - f + 3 < 7 ? F - f + 3 : 7;
+                    for (int cc = 0; cc < ch; cc += SERCE_VEC_W) {
+                        const float *wc = b->dw + (size_t)(cc / SERCE_VEC_W) * 49 * SERCE_VEC_W;
+                        dw7_pixel_vec(wc, x, F, ch, t, f, cc, s0, s1, j0, j1, d);
                     }
                 }
             }
