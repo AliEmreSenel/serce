@@ -42,6 +42,8 @@ typedef struct {
     serce_text *chunks;
     size_t n_chunks, next;
     size_t input_tokens, samples; /* totals so far: token ids synthesized, samples returned */
+    void *scratch;
+    size_t scratch_cap;
 } serce_speech;
 
 /* Splits text into chunks (normalized, at most max_chars each). Returns the chunk count; 0 = nothing to speak. */

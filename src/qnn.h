@@ -794,6 +794,408 @@ static inline void serce_linear_q_avx2(const linear_t *l, const float *x, int T,
     if (xq != stack_xq) free(xq);
 }
 
+static inline void serce_qx_u7_minmax_avx2(const float *restrict xr, int in, float mn, float mx,
+                                           uint32_t *restrict xq_u32, float *restrict out_min, float *restrict out_sx) {
+    const int k4 = (in + 3) / 4;
+    const __m256 v127 = _mm256_set1_ps(127.0f);
+    uint8_t *dst = (uint8_t *)xq_u32;
+    const float range = mx - mn;
+    const float sx = range > 1e-12f ? range * (1.0f / 127.0f) : 0.0f;
+    const float inv = range > 1e-12f ? 127.0f / range : 0.0f;
+    *out_min = mn;
+    *out_sx = sx;
+    const __m256 vmn = _mm256_set1_ps(mn), vinv = _mm256_set1_ps(inv);
+    int i = 0;
+    for (; i + 16 <= in; i += 16) {
+        const __m256 f0 = _mm256_min_ps(_mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(xr + i), vmn), vinv), v127);
+        const __m256 f1 = _mm256_min_ps(_mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(xr + i + 8), vmn), vinv), v127);
+        const __m256i p16 = _mm256_packs_epi32(_mm256_cvtps_epi32(f0), _mm256_cvtps_epi32(f1));
+        const __m128i u8_a = _mm_packus_epi16(_mm256_castsi256_si128(p16), _mm256_extracti128_si256(p16, 1));
+        _mm_storeu_si128((__m128i *)(dst + i), _mm_shuffle_epi32(u8_a, _MM_SHUFFLE(3, 1, 2, 0)));
+    }
+    for (; i + 8 <= in; i += 8) {
+        const __m256 f0 = _mm256_min_ps(_mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(xr + i), vmn), vinv), v127);
+        const __m256i qi = _mm256_cvtps_epi32(f0);
+        const __m128i p16 = _mm_packs_epi32(_mm256_castsi256_si128(qi), _mm256_extracti128_si256(qi, 1));
+        _mm_storel_epi64((__m128i *)(dst + i), _mm_packus_epi16(p16, p16));
+    }
+    for (; i < in; i++) {
+        const int q = (int)lrintf((xr[i] - mn) * inv);
+        dst[i] = (uint8_t)(q < 0 ? 0 : (q > 127 ? 127 : q));
+    }
+    for (; i < k4 * 4; i++) dst[i] = 0;
+}
+
+static inline void serce_qx_norm_u7_avx2(const float *restrict x, int T, int in, float mean,
+                                         const float *restrict g_eff, const float *restrict b,
+                                         uint32_t *restrict xq_u32, float *restrict xmin_arr, float *restrict sx_arr) {
+    const int k4 = (in + 3) / 4;
+    const __m256 vm = _mm256_set1_ps(mean);
+    float tmp_row[512];
+    for (int t = 0; t < T; t++) {
+        const float *xr = x + (size_t)t * in;
+        __m256 vmin = _mm256_set1_ps((xr[0] - mean) * g_eff[0] + b[0]), vmax = vmin;
+        int i = 0;
+        for (; i + 8 <= in; i += 8) {
+            const __m256 v = _mm256_fmadd_ps(_mm256_sub_ps(_mm256_loadu_ps(xr + i), vm),
+                                             _mm256_loadu_ps(g_eff + i), _mm256_loadu_ps(b + i));
+            _mm256_storeu_ps(tmp_row + i, v);
+            vmin = _mm256_min_ps(vmin, v);
+            vmax = _mm256_max_ps(vmax, v);
+        }
+        __m128 lmin = _mm_min_ps(_mm256_castps256_ps128(vmin), _mm256_extractf128_ps(vmin, 1));
+        __m128 lmax = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+        lmin = _mm_min_ps(lmin, _mm_movehl_ps(lmin, lmin));
+        lmin = _mm_min_ss(lmin, _mm_shuffle_ps(lmin, lmin, 1));
+        lmax = _mm_max_ps(lmax, _mm_movehl_ps(lmax, lmax));
+        lmax = _mm_max_ss(lmax, _mm_shuffle_ps(lmax, lmax, 1));
+        float mn = _mm_cvtss_f32(lmin), mx = _mm_cvtss_f32(lmax);
+        for (; i < in; i++) {
+            const float v = (xr[i] - mean) * g_eff[i] + b[i];
+            tmp_row[i] = v;
+            if (v < mn) mn = v;
+            if (v > mx) mx = v;
+        }
+        serce_qx_u7_minmax_avx2(tmp_row, in, mn, mx, xq_u32 + (size_t)t * k4, xmin_arr + t, sx_arr + t);
+    }
+}
+
+static inline __m256 serce_gelu_avx2(__m256 xi) {
+    const __m256 vc = _mm256_set1_ps(5.199999809f);
+    const __m256 vz = _mm256_setzero_ps();
+    const __m256 vabs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    const __m256 t = _mm256_min_ps(_mm256_and_ps(xi, vabs), vc);
+    const __m256 relu = _mm256_max_ps(xi, vz);
+    __m256 q = _mm256_fmadd_ps(_mm256_set1_ps(-1.926894765e-04f), t, _mm256_set1_ps(1.953326166e-03f));
+    q = _mm256_fmadd_ps(q, t, _mm256_set1_ps(-1.146942843e-03f));
+    q = _mm256_fmadd_ps(q, t, _mm256_set1_ps(-3.167298064e-02f));
+    q = _mm256_fmadd_ps(q, t, _mm256_set1_ps(-9.151717275e-02f));
+    q = _mm256_fmadd_ps(q, t, _mm256_set1_ps(9.170081019e-01f));
+    q = _mm256_mul_ps(q, q);
+    q = _mm256_mul_ps(q, q);
+    q = _mm256_mul_ps(q, q);
+    return _mm256_fnmadd_ps(q, t, relu);
+}
+
+static inline void serce_gelu_qx_u7_avx2(float *tile_mid, int mid_stride, int rows, int mid,
+                                          uint32_t *xq, float *xmin, float *sx) {
+    const int k4 = (mid + 3) / 4;
+    const __m256 vc = _mm256_set1_ps(5.199999809f);
+    const __m256 vz = _mm256_setzero_ps();
+    const __m256 vabs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    const __m256 c5 = _mm256_set1_ps(-1.926894765e-04f), c4 = _mm256_set1_ps(1.953326166e-03f);
+    const __m256 c3 = _mm256_set1_ps(-1.146942843e-03f), c2 = _mm256_set1_ps(-3.167298064e-02f);
+    const __m256 c1 = _mm256_set1_ps(-9.151717275e-02f), c0 = _mm256_set1_ps(9.170081019e-01f);
+    const __m256 vpos_inf = _mm256_set1_ps(HUGE_VALF), vneg_inf = _mm256_set1_ps(-HUGE_VALF);
+    for (int r = 0; r < rows; r++) {
+        float *row = tile_mid + (size_t)r * mid_stride;
+        __m256 vmin0 = vpos_inf, vmin1 = vpos_inf, vmin2 = vpos_inf, vmin3 = vpos_inf;
+        __m256 vmax0 = vneg_inf, vmax1 = vneg_inf, vmax2 = vneg_inf, vmax3 = vneg_inf;
+        int o = 0;
+        for (; o + 32 <= mid; o += 32) {
+            const __m256 x0 = _mm256_loadu_ps(row + o), x1 = _mm256_loadu_ps(row + o + 8);
+            const __m256 x2 = _mm256_loadu_ps(row + o + 16), x3 = _mm256_loadu_ps(row + o + 24);
+            const __m256 t0 = _mm256_min_ps(_mm256_and_ps(x0, vabs), vc);
+            const __m256 t1 = _mm256_min_ps(_mm256_and_ps(x1, vabs), vc);
+            const __m256 t2 = _mm256_min_ps(_mm256_and_ps(x2, vabs), vc);
+            const __m256 t3 = _mm256_min_ps(_mm256_and_ps(x3, vabs), vc);
+            const __m256 r0 = _mm256_max_ps(x0, vz), r1 = _mm256_max_ps(x1, vz);
+            const __m256 r2 = _mm256_max_ps(x2, vz), r3 = _mm256_max_ps(x3, vz);
+            __m256 q0 = _mm256_fmadd_ps(c5, t0, c4), q1 = _mm256_fmadd_ps(c5, t1, c4);
+            __m256 q2 = _mm256_fmadd_ps(c5, t2, c4), q3 = _mm256_fmadd_ps(c5, t3, c4);
+            q0 = _mm256_fmadd_ps(q0, t0, c3); q1 = _mm256_fmadd_ps(q1, t1, c3);
+            q2 = _mm256_fmadd_ps(q2, t2, c3); q3 = _mm256_fmadd_ps(q3, t3, c3);
+            q0 = _mm256_fmadd_ps(q0, t0, c2); q1 = _mm256_fmadd_ps(q1, t1, c2);
+            q2 = _mm256_fmadd_ps(q2, t2, c2); q3 = _mm256_fmadd_ps(q3, t3, c2);
+            q0 = _mm256_fmadd_ps(q0, t0, c1); q1 = _mm256_fmadd_ps(q1, t1, c1);
+            q2 = _mm256_fmadd_ps(q2, t2, c1); q3 = _mm256_fmadd_ps(q3, t3, c1);
+            q0 = _mm256_fmadd_ps(q0, t0, c0); q1 = _mm256_fmadd_ps(q1, t1, c0);
+            q2 = _mm256_fmadd_ps(q2, t2, c0); q3 = _mm256_fmadd_ps(q3, t3, c0);
+            q0 = _mm256_mul_ps(q0, q0); q1 = _mm256_mul_ps(q1, q1);
+            q2 = _mm256_mul_ps(q2, q2); q3 = _mm256_mul_ps(q3, q3);
+            q0 = _mm256_mul_ps(q0, q0); q1 = _mm256_mul_ps(q1, q1);
+            q2 = _mm256_mul_ps(q2, q2); q3 = _mm256_mul_ps(q3, q3);
+            q0 = _mm256_mul_ps(q0, q0); q1 = _mm256_mul_ps(q1, q1);
+            q2 = _mm256_mul_ps(q2, q2); q3 = _mm256_mul_ps(q3, q3);
+            const __m256 v0 = _mm256_fnmadd_ps(q0, t0, r0);
+            const __m256 v1 = _mm256_fnmadd_ps(q1, t1, r1);
+            const __m256 v2 = _mm256_fnmadd_ps(q2, t2, r2);
+            const __m256 v3 = _mm256_fnmadd_ps(q3, t3, r3);
+            _mm256_storeu_ps(row + o, v0);
+            _mm256_storeu_ps(row + o + 8, v1);
+            _mm256_storeu_ps(row + o + 16, v2);
+            _mm256_storeu_ps(row + o + 24, v3);
+            vmin0 = _mm256_min_ps(vmin0, v0); vmax0 = _mm256_max_ps(vmax0, v0);
+            vmin1 = _mm256_min_ps(vmin1, v1); vmax1 = _mm256_max_ps(vmax1, v1);
+            vmin2 = _mm256_min_ps(vmin2, v2); vmax2 = _mm256_max_ps(vmax2, v2);
+            vmin3 = _mm256_min_ps(vmin3, v3); vmax3 = _mm256_max_ps(vmax3, v3);
+        }
+        for (; o + 8 <= mid; o += 8) {
+            const __m256 v = serce_gelu_avx2(_mm256_loadu_ps(row + o));
+            _mm256_storeu_ps(row + o, v);
+            vmin0 = _mm256_min_ps(vmin0, v);
+            vmax0 = _mm256_max_ps(vmax0, v);
+        }
+        const __m256 vmin = _mm256_min_ps(_mm256_min_ps(vmin0, vmin1), _mm256_min_ps(vmin2, vmin3));
+        const __m256 vmax = _mm256_max_ps(_mm256_max_ps(vmax0, vmax1), _mm256_max_ps(vmax2, vmax3));
+        __m128 lmin = _mm_min_ps(_mm256_castps256_ps128(vmin), _mm256_extractf128_ps(vmin, 1));
+        __m128 lmax = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+        lmin = _mm_min_ps(lmin, _mm_movehl_ps(lmin, lmin));
+        lmin = _mm_min_ss(lmin, _mm_shuffle_ps(lmin, lmin, 1));
+        lmax = _mm_max_ps(lmax, _mm_movehl_ps(lmax, lmax));
+        lmax = _mm_max_ss(lmax, _mm_shuffle_ps(lmax, lmax, 1));
+        float mn = _mm_cvtss_f32(lmin), mx = _mm_cvtss_f32(lmax);
+        for (; o < mid; o++) {
+            const float xi = row[o], a = fabsf(xi);
+            const float t = a < 5.199999809f ? a : 5.199999809f;
+            const float relu = xi > 0.0f ? xi : 0.0f;
+            float q = -1.926894765e-04f * t + 1.953326166e-03f;
+            q = q * t + -1.146942843e-03f;
+            q = q * t + -3.167298064e-02f;
+            q = q * t + -9.151717275e-02f;
+            q = q * t + 9.170081019e-01f;
+            q *= q; q *= q; q *= q;
+            const float v = relu - q * t;
+            row[o] = v;
+            if (v < mn) mn = v;
+            if (v > mx) mx = v;
+        }
+        serce_qx_u7_minmax_avx2(row, mid, mn, mx, xq + (size_t)r * k4, xmin + r, sx + r);
+    }
+}
+
+static inline void serce_store_gated_avx2(float *y_base, const float *res_base, int out2, int o, int rows, int cols,
+                                          const int32_t acc[][8], const float *xmin, const float *sx,
+                                          __m256 sw, __m256 cs, __m256 bv, const float *gamma) {
+    if (cols == 8) {
+        if (gamma) {
+            const __m256 vg = _mm256_loadu_ps(gamma + o);
+            int r = 0;
+            for (; r + 1 < rows; r += 2) {
+                const __m256 v0 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_set1_ps(sx[r]), sw),
+                                                  _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i *)acc[r])),
+                                                  _mm256_fmadd_ps(_mm256_set1_ps(xmin[r]), cs, bv));
+                const __m256 v1 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_set1_ps(sx[r + 1]), sw),
+                                                  _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i *)acc[r + 1])),
+                                                  _mm256_fmadd_ps(_mm256_set1_ps(xmin[r + 1]), cs, bv));
+                const __m256 vr0 = _mm256_loadu_ps(res_base + (size_t)r * out2 + o);
+                const __m256 vr1 = _mm256_loadu_ps(res_base + (size_t)(r + 1) * out2 + o);
+                _mm256_storeu_ps(y_base + (size_t)r * out2 + o, _mm256_fmadd_ps(v0, vg, vr0));
+                _mm256_storeu_ps(y_base + (size_t)(r + 1) * out2 + o, _mm256_fmadd_ps(v1, vg, vr1));
+            }
+            if (r < rows) {
+                const __m256 v = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_set1_ps(sx[r]), sw),
+                                                 _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i *)acc[r])),
+                                                 _mm256_fmadd_ps(_mm256_set1_ps(xmin[r]), cs, bv));
+                const __m256 vr = _mm256_loadu_ps(res_base + (size_t)r * out2 + o);
+                _mm256_storeu_ps(y_base + (size_t)r * out2 + o, _mm256_fmadd_ps(v, vg, vr));
+            }
+        } else {
+            int r = 0;
+            for (; r + 1 < rows; r += 2) {
+                const __m256 v0 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_set1_ps(sx[r]), sw),
+                                                  _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i *)acc[r])),
+                                                  _mm256_fmadd_ps(_mm256_set1_ps(xmin[r]), cs, bv));
+                const __m256 v1 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_set1_ps(sx[r + 1]), sw),
+                                                  _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i *)acc[r + 1])),
+                                                  _mm256_fmadd_ps(_mm256_set1_ps(xmin[r + 1]), cs, bv));
+                const __m256 vr0 = _mm256_loadu_ps(res_base + (size_t)r * out2 + o);
+                const __m256 vr1 = _mm256_loadu_ps(res_base + (size_t)(r + 1) * out2 + o);
+                _mm256_storeu_ps(y_base + (size_t)r * out2 + o, _mm256_add_ps(vr0, v0));
+                _mm256_storeu_ps(y_base + (size_t)(r + 1) * out2 + o, _mm256_add_ps(vr1, v1));
+            }
+            if (r < rows) {
+                const __m256 v = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_set1_ps(sx[r]), sw),
+                                                 _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i *)acc[r])),
+                                                 _mm256_fmadd_ps(_mm256_set1_ps(xmin[r]), cs, bv));
+                const __m256 vr = _mm256_loadu_ps(res_base + (size_t)r * out2 + o);
+                _mm256_storeu_ps(y_base + (size_t)r * out2 + o, _mm256_add_ps(vr, v));
+            }
+        }
+    } else {
+        float tmp[8];
+        for (int r = 0; r < rows; r++) {
+            const __m256 v = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_set1_ps(sx[r]), sw),
+                                             _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i *)acc[r])),
+                                             _mm256_fmadd_ps(_mm256_set1_ps(xmin[r]), cs, bv));
+            _mm256_storeu_ps(tmp, v);
+            const float *rr = res_base + (size_t)r * out2 + o;
+            float *yr = y_base + (size_t)r * out2 + o;
+            if (gamma)
+                for (int c = 0; c < cols; c++) yr[c] = rr[c] + gamma[o + c] * tmp[c];
+            else
+                for (int c = 0; c < cols; c++) yr[c] = rr[c] + tmp[c];
+        }
+    }
+}
+
+static inline void serce_ffn_gelu_gated_avx2(const linear_t *w1, const linear_t *w2, const float *x, const float *res,
+                                             const float *gamma, float norm_mean, const float *norm_g,
+                                             const float *norm_b, int T, float *y) {
+    const int in1 = w1->in, k4_1 = (in1 + 3) / 4, mid = w1->out, out1_pad = w1->out_pad;
+    const int k4_2 = (mid + 3) / 4, out2 = w2->out, out2_pad = w2->out_pad;
+    const int is_s6_1 = w1->qtype == SERCE_DT_S6_COL;
+    const int is_s6_2 = w2->qtype == SERCE_DT_S6_COL;
+    const int mid_stride = (mid & 63) == 0 ? mid + 8 : mid;
+    const int R_BLK = is_s6_1 ? (mid <= 128 ? 24 : (mid <= 384 ? 18 : 12))
+                              : (mid <= 256 ? 24 : (mid <= 512 ? 16 : 12));
+    float tile_mid[32 * 264];
+    uint32_t xq[24 * 128];
+    float xmin[24], sx[24], bias_z[8] = {0};
+
+    for (int t0 = 0; t0 < T; t0 += R_BLK) {
+        const int rows = T - t0 < R_BLK ? T - t0 : R_BLK;
+        if (norm_g)
+            serce_qx_norm_u7_avx2(x + (size_t)t0 * in1, rows, in1, norm_mean, norm_g, norm_b, xq, xmin, sx);
+        else
+            serce_qx_u7_avx2(x + (size_t)t0 * in1, rows, in1, xq, xmin, sx);
+
+        for (int o = 0; o < out1_pad; o += 8) {
+            const int cols = mid - o < 8 ? mid - o : 8;
+            const int8_t *wpp = w1->qw + (size_t)o * k4_1 * 4;
+            const __m256 swv = _mm256_loadu_ps(w1->sw + o), csv = _mm256_loadu_ps(w1->wcs + o);
+            __m256 bv = _mm256_setzero_ps();
+            if (w1->b) {
+                if (cols == 8) bv = _mm256_loadu_ps(w1->b + o);
+                else memcpy(bias_z, w1->b + o, sizeof(float) * (size_t)cols), bv = _mm256_loadu_ps(bias_z);
+            }
+            int t = 0;
+            if (cols == 8) {
+                if (is_s6_1) {
+#if defined(__x86_64__)
+                    int32_t acc6[6][8];
+                    for (; t + 6 <= rows; t += 6) {
+                        serce_qgemm_w6_6x8_avx2(xq + (size_t)t * k4_1, k4_1, wpp, acc6);
+                        serce_dequant_q8_fast_avx2(tile_mid + (size_t)t * mid_stride + o, mid_stride, 6, acc6, xmin + t, sx + t, swv, csv, bv);
+                    }
+#endif
+                    int32_t acc4[4][8];
+                    if (t + 4 <= rows) {
+                        serce_qgemm_w6_4x8_avx2(xq + (size_t)t * k4_1, k4_1, wpp, acc4);
+                        serce_dequant_q8_fast_avx2(tile_mid + (size_t)t * mid_stride + o, mid_stride, 4, acc4, xmin + t, sx + t, swv, csv, bv);
+                        t += 4;
+                    }
+                    int32_t acc1[1][8];
+                    for (; t < rows; t++) {
+                        serce_qgemm_w6_1x8_avx2(xq + (size_t)t * k4_1, k4_1, wpp, acc1[0]);
+                        serce_dequant_q8_fast_avx2(tile_mid + (size_t)t * mid_stride + o, mid_stride, 1, acc1, xmin + t, sx + t, swv, csv, bv);
+                    }
+                } else {
+                    int32_t acc8[8][8];
+                    for (; t + 8 <= rows; t += 8) {
+                        serce_qgemm_w8_8x8_avx2(xq + (size_t)t * k4_1, k4_1, wpp, acc8);
+                        serce_dequant_q8_fast_avx2(tile_mid + (size_t)t * mid_stride + o, mid_stride, 8, acc8, xmin + t, sx + t, swv, csv, bv);
+                    }
+                    int32_t acc4[4][8];
+                    if (t + 4 <= rows) {
+                        serce_qgemm_w8_4x8_avx2(xq + (size_t)t * k4_1, k4_1, wpp, acc4);
+                        serce_dequant_q8_fast_avx2(tile_mid + (size_t)t * mid_stride + o, mid_stride, 4, acc4, xmin + t, sx + t, swv, csv, bv);
+                        t += 4;
+                    }
+                    int32_t acc1[1][8];
+                    for (; t < rows; t++) {
+                        serce_qgemm_w8_1x8_avx2(xq + (size_t)t * k4_1, k4_1, wpp, acc1[0]);
+                        serce_dequant_q8_fast_avx2(tile_mid + (size_t)t * mid_stride + o, mid_stride, 1, acc1, xmin + t, sx + t, swv, csv, bv);
+                    }
+                }
+            } else if (is_s6_1) {
+#if defined(__x86_64__)
+                int32_t acc6[6][8];
+                for (; t + 6 <= rows; t += 6) {
+                    serce_qgemm_w6_6x8_avx2(xq + (size_t)t * k4_1, k4_1, wpp, acc6);
+                    serce_dequant_q8_avx2(tile_mid + (size_t)t * mid_stride + o, mid_stride, 6, cols, acc6, xmin + t, sx + t, swv, csv, bv, 0);
+                }
+#endif
+                int32_t acc4[4][8];
+                if (t + 4 <= rows) {
+                    serce_qgemm_w6_4x8_avx2(xq + (size_t)t * k4_1, k4_1, wpp, acc4);
+                    serce_dequant_q8_avx2(tile_mid + (size_t)t * mid_stride + o, mid_stride, 4, cols, acc4, xmin + t, sx + t, swv, csv, bv, 0);
+                    t += 4;
+                }
+                int32_t acc1[1][8];
+                for (; t < rows; t++) {
+                    serce_qgemm_w6_1x8_avx2(xq + (size_t)t * k4_1, k4_1, wpp, acc1[0]);
+                    serce_dequant_q8_avx2(tile_mid + (size_t)t * mid_stride + o, mid_stride, 1, cols, acc1, xmin + t, sx + t, swv, csv, bv, 0);
+                }
+            } else {
+                int32_t acc8[8][8];
+                for (; t + 8 <= rows; t += 8) {
+                    serce_qgemm_w8_8x8_avx2(xq + (size_t)t * k4_1, k4_1, wpp, acc8);
+                    serce_dequant_q8_avx2(tile_mid + (size_t)t * mid_stride + o, mid_stride, 8, cols, acc8, xmin + t, sx + t, swv, csv, bv, 0);
+                }
+                int32_t acc4[4][8];
+                if (t + 4 <= rows) {
+                    serce_qgemm_w8_4x8_avx2(xq + (size_t)t * k4_1, k4_1, wpp, acc4);
+                    serce_dequant_q8_avx2(tile_mid + (size_t)t * mid_stride + o, mid_stride, 4, cols, acc4, xmin + t, sx + t, swv, csv, bv, 0);
+                    t += 4;
+                }
+                int32_t acc1[1][8];
+                for (; t < rows; t++) {
+                    serce_qgemm_w8_1x8_avx2(xq + (size_t)t * k4_1, k4_1, wpp, acc1[0]);
+                    serce_dequant_q8_avx2(tile_mid + (size_t)t * mid_stride + o, mid_stride, 1, cols, acc1, xmin + t, sx + t, swv, csv, bv, 0);
+                }
+            }
+        }
+        serce_gelu_qx_u7_avx2(tile_mid, mid_stride, rows, mid, xq, xmin, sx);
+        const float *res_base = res + (size_t)t0 * out2;
+        float *y_base = y + (size_t)t0 * out2;
+        for (int o = 0; o < out2_pad; o += 8) {
+            const int cols = out2 - o < 8 ? out2 - o : 8;
+            const int8_t *wpp = w2->qw + (size_t)o * k4_2 * 4;
+            const __m256 swv = _mm256_loadu_ps(w2->sw + o), csv = _mm256_loadu_ps(w2->wcs + o);
+            __m256 bv = _mm256_setzero_ps();
+            if (w2->b) {
+                if (cols == 8) bv = _mm256_loadu_ps(w2->b + o);
+                else memcpy(bias_z, w2->b + o, sizeof(float) * (size_t)cols), bv = _mm256_loadu_ps(bias_z);
+            }
+            int t = 0;
+            if (is_s6_2) {
+#if defined(__x86_64__)
+                int32_t acc6[6][8];
+                for (; t + 6 <= rows; t += 6) {
+                    serce_qgemm_w6_6x8_avx2(xq + (size_t)t * k4_2, k4_2, wpp, acc6);
+                    serce_store_gated_avx2(y_base + (size_t)t * out2, res_base + (size_t)t * out2, out2, o, 6, cols, acc6,
+                                           xmin + t, sx + t, swv, csv, bv, gamma);
+                }
+#endif
+                int32_t acc4[4][8];
+                if (t + 4 <= rows) {
+                    serce_qgemm_w6_4x8_avx2(xq + (size_t)t * k4_2, k4_2, wpp, acc4);
+                    serce_store_gated_avx2(y_base + (size_t)t * out2, res_base + (size_t)t * out2, out2, o, 4, cols, acc4,
+                                           xmin + t, sx + t, swv, csv, bv, gamma);
+                    t += 4;
+                }
+                int32_t acc1[1][8];
+                for (; t < rows; t++) {
+                    serce_qgemm_w6_1x8_avx2(xq + (size_t)t * k4_2, k4_2, wpp, acc1[0]);
+                    serce_store_gated_avx2(y_base + (size_t)t * out2, res_base + (size_t)t * out2, out2, o, 1, cols, acc1,
+                                           xmin + t, sx + t, swv, csv, bv, gamma);
+                }
+            } else {
+                int32_t acc8[8][8];
+                for (; t + 8 <= rows; t += 8) {
+                    serce_qgemm_w8_8x8_avx2(xq + (size_t)t * k4_2, k4_2, wpp, acc8);
+                    serce_store_gated_avx2(y_base + (size_t)t * out2, res_base + (size_t)t * out2, out2, o, 8, cols, acc8,
+                                           xmin + t, sx + t, swv, csv, bv, gamma);
+                }
+                int32_t acc4[4][8];
+                if (t + 4 <= rows) {
+                    serce_qgemm_w8_4x8_avx2(xq + (size_t)t * k4_2, k4_2, wpp, acc4);
+                    serce_store_gated_avx2(y_base + (size_t)t * out2, res_base + (size_t)t * out2, out2, o, 4, cols, acc4,
+                                           xmin + t, sx + t, swv, csv, bv, gamma);
+                    t += 4;
+                }
+                int32_t acc1[1][8];
+                for (; t < rows; t++) {
+                    serce_qgemm_w8_1x8_avx2(xq + (size_t)t * k4_2, k4_2, wpp, acc1[0]);
+                    serce_store_gated_avx2(y_base + (size_t)t * out2, res_base + (size_t)t * out2, out2, o, 1, cols, acc1,
+                                           xmin + t, sx + t, swv, csv, bv, gamma);
+                }
+            }
+        }
+    }
+}
+
 #elif defined(__SSSE3__)
 static inline void serce_qx_u7_sse(const float *restrict x, int T, int in, uint32_t *restrict xq,
                                    float *restrict xmin, float *restrict sx) {
@@ -1038,6 +1440,343 @@ static inline void serce_linear_q_ssse3(const linear_t *l, const float *x, int T
     if (xq != stack_xq) free(xq);
 }
 
+static inline void serce_qx_u7_minmax_sse(const float *restrict xr, int in, float mn, float mx,
+                                          uint32_t *restrict xq_u32, float *restrict out_min, float *restrict out_sx) {
+    const int k4 = (in + 3) / 4;
+    const __m128 v127 = _mm_set1_ps(127.0f), vz = _mm_setzero_ps();
+    uint8_t *dst = (uint8_t *)xq_u32;
+    const float range = mx - mn;
+    const float sx = range > 1e-12f ? range * (1.0f / 127.0f) : 0.0f;
+    const float inv = range > 1e-12f ? 127.0f / range : 0.0f;
+    *out_min = mn;
+    *out_sx = sx;
+    const __m128 vmn = _mm_set1_ps(mn), vinv = _mm_set1_ps(inv);
+    int i = 0;
+    for (; i + 8 <= in; i += 8) {
+        const __m128 q0 = _mm_min_ps(_mm_max_ps(_mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(xr + i), vmn), vinv), vz), v127);
+        const __m128 q1 = _mm_min_ps(_mm_max_ps(_mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(xr + i + 4), vmn), vinv), vz), v127);
+        const __m128i p16 = _mm_packs_epi32(_mm_cvtps_epi32(q0), _mm_cvtps_epi32(q1));
+        _mm_storel_epi64((__m128i *)(dst + i), _mm_packus_epi16(p16, p16));
+    }
+    for (; i < in; i++) {
+        const int q = (int)lrintf((xr[i] - mn) * inv);
+        dst[i] = (uint8_t)(q < 0 ? 0 : (q > 127 ? 127 : q));
+    }
+    for (; i < k4 * 4; i++) dst[i] = 0;
+}
+
+static inline void serce_qx_norm_u7_sse(const float *restrict x, int T, int in, float mean,
+                                        const float *restrict g_eff, const float *restrict b,
+                                        uint32_t *restrict xq_u32, float *restrict xmin_arr, float *restrict sx_arr) {
+    const int k4 = (in + 3) / 4;
+    const __m128 vm = _mm_set1_ps(mean);
+    float tmp_row[512];
+    for (int t = 0; t < T; t++) {
+        const float *xr = x + (size_t)t * in;
+        __m128 vmin = _mm_set1_ps((xr[0] - mean) * g_eff[0] + b[0]), vmax = vmin;
+        int i = 0;
+        for (; i + 4 <= in; i += 4) {
+            const __m128 v = _mm_add_ps(_mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(xr + i), vm),
+                                                   _mm_loadu_ps(g_eff + i)),
+                                        _mm_loadu_ps(b + i));
+            _mm_storeu_ps(tmp_row + i, v);
+            vmin = _mm_min_ps(vmin, v);
+            vmax = _mm_max_ps(vmax, v);
+        }
+        vmin = _mm_min_ps(vmin, _mm_movehl_ps(vmin, vmin));
+        vmin = _mm_min_ss(vmin, _mm_shuffle_ps(vmin, vmin, 1));
+        vmax = _mm_max_ps(vmax, _mm_movehl_ps(vmax, vmax));
+        vmax = _mm_max_ss(vmax, _mm_shuffle_ps(vmax, vmax, 1));
+        float mn = _mm_cvtss_f32(vmin), mx = _mm_cvtss_f32(vmax);
+        for (; i < in; i++) {
+            const float v = (xr[i] - mean) * g_eff[i] + b[i];
+            tmp_row[i] = v;
+            if (v < mn) mn = v;
+            if (v > mx) mx = v;
+        }
+        serce_qx_u7_minmax_sse(tmp_row, in, mn, mx, xq_u32 + (size_t)t * k4, xmin_arr + t, sx_arr + t);
+    }
+}
+
+static inline __m128 serce_gelu_sse(__m128 xi) {
+    const __m128 vc = _mm_set1_ps(5.199999809f);
+    const __m128 vz = _mm_setzero_ps();
+    const __m128 vabs = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+    const __m128 t = _mm_min_ps(_mm_and_ps(xi, vabs), vc);
+    const __m128 relu = _mm_max_ps(xi, vz);
+    __m128 q = _mm_add_ps(_mm_mul_ps(_mm_set1_ps(-1.926894765e-04f), t), _mm_set1_ps(1.953326166e-03f));
+    q = _mm_add_ps(_mm_mul_ps(q, t), _mm_set1_ps(-1.146942843e-03f));
+    q = _mm_add_ps(_mm_mul_ps(q, t), _mm_set1_ps(-3.167298064e-02f));
+    q = _mm_add_ps(_mm_mul_ps(q, t), _mm_set1_ps(-9.151717275e-02f));
+    q = _mm_add_ps(_mm_mul_ps(q, t), _mm_set1_ps(9.170081019e-01f));
+    q = _mm_mul_ps(q, q);
+    q = _mm_mul_ps(q, q);
+    q = _mm_mul_ps(q, q);
+    return _mm_sub_ps(relu, _mm_mul_ps(q, t));
+}
+
+static inline void serce_gelu_qx_u7_sse(float *tile_mid, int mid_stride, int rows, int mid,
+                                         uint32_t *xq, float *xmin, float *sx) {
+    const int k4 = (mid + 3) / 4;
+    const __m128 vc = _mm_set1_ps(5.199999809f);
+    const __m128 vz = _mm_setzero_ps();
+    const __m128 vabs = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+    const __m128 c5 = _mm_set1_ps(-1.926894765e-04f), c4 = _mm_set1_ps(1.953326166e-03f);
+    const __m128 c3 = _mm_set1_ps(-1.146942843e-03f), c2 = _mm_set1_ps(-3.167298064e-02f);
+    const __m128 c1 = _mm_set1_ps(-9.151717275e-02f), c0 = _mm_set1_ps(9.170081019e-01f);
+    const __m128 vpos_inf = _mm_set1_ps(HUGE_VALF), vneg_inf = _mm_set1_ps(-HUGE_VALF);
+    for (int r = 0; r < rows; r++) {
+        float *row = tile_mid + (size_t)r * mid_stride;
+        __m128 vmin0 = vpos_inf, vmin1 = vpos_inf, vmin2 = vpos_inf, vmin3 = vpos_inf;
+        __m128 vmax0 = vneg_inf, vmax1 = vneg_inf, vmax2 = vneg_inf, vmax3 = vneg_inf;
+        int o = 0;
+        for (; o + 16 <= mid; o += 16) {
+            const __m128 x0 = _mm_loadu_ps(row + o), x1 = _mm_loadu_ps(row + o + 4);
+            const __m128 x2 = _mm_loadu_ps(row + o + 8), x3 = _mm_loadu_ps(row + o + 12);
+            const __m128 t0 = _mm_min_ps(_mm_and_ps(x0, vabs), vc);
+            const __m128 t1 = _mm_min_ps(_mm_and_ps(x1, vabs), vc);
+            const __m128 t2 = _mm_min_ps(_mm_and_ps(x2, vabs), vc);
+            const __m128 t3 = _mm_min_ps(_mm_and_ps(x3, vabs), vc);
+            const __m128 r0 = _mm_max_ps(x0, vz), r1 = _mm_max_ps(x1, vz);
+            const __m128 r2 = _mm_max_ps(x2, vz), r3 = _mm_max_ps(x3, vz);
+            __m128 q0 = _mm_add_ps(_mm_mul_ps(c5, t0), c4), q1 = _mm_add_ps(_mm_mul_ps(c5, t1), c4);
+            __m128 q2 = _mm_add_ps(_mm_mul_ps(c5, t2), c4), q3 = _mm_add_ps(_mm_mul_ps(c5, t3), c4);
+            q0 = _mm_add_ps(_mm_mul_ps(q0, t0), c3); q1 = _mm_add_ps(_mm_mul_ps(q1, t1), c3);
+            q2 = _mm_add_ps(_mm_mul_ps(q2, t2), c3); q3 = _mm_add_ps(_mm_mul_ps(q3, t3), c3);
+            q0 = _mm_add_ps(_mm_mul_ps(q0, t0), c2); q1 = _mm_add_ps(_mm_mul_ps(q1, t1), c2);
+            q2 = _mm_add_ps(_mm_mul_ps(q2, t2), c2); q3 = _mm_add_ps(_mm_mul_ps(q3, t3), c2);
+            q0 = _mm_add_ps(_mm_mul_ps(q0, t0), c1); q1 = _mm_add_ps(_mm_mul_ps(q1, t1), c1);
+            q2 = _mm_add_ps(_mm_mul_ps(q2, t2), c1); q3 = _mm_add_ps(_mm_mul_ps(q3, t3), c1);
+            q0 = _mm_add_ps(_mm_mul_ps(q0, t0), c0); q1 = _mm_add_ps(_mm_mul_ps(q1, t1), c0);
+            q2 = _mm_add_ps(_mm_mul_ps(q2, t2), c0); q3 = _mm_add_ps(_mm_mul_ps(q3, t3), c0);
+            q0 = _mm_mul_ps(q0, q0); q1 = _mm_mul_ps(q1, q1);
+            q2 = _mm_mul_ps(q2, q2); q3 = _mm_mul_ps(q3, q3);
+            q0 = _mm_mul_ps(q0, q0); q1 = _mm_mul_ps(q1, q1);
+            q2 = _mm_mul_ps(q2, q2); q3 = _mm_mul_ps(q3, q3);
+            q0 = _mm_mul_ps(q0, q0); q1 = _mm_mul_ps(q1, q1);
+            q2 = _mm_mul_ps(q2, q2); q3 = _mm_mul_ps(q3, q3);
+            const __m128 v0 = _mm_sub_ps(r0, _mm_mul_ps(q0, t0));
+            const __m128 v1 = _mm_sub_ps(r1, _mm_mul_ps(q1, t1));
+            const __m128 v2 = _mm_sub_ps(r2, _mm_mul_ps(q2, t2));
+            const __m128 v3 = _mm_sub_ps(r3, _mm_mul_ps(q3, t3));
+            _mm_storeu_ps(row + o, v0);
+            _mm_storeu_ps(row + o + 4, v1);
+            _mm_storeu_ps(row + o + 8, v2);
+            _mm_storeu_ps(row + o + 12, v3);
+            vmin0 = _mm_min_ps(vmin0, v0); vmax0 = _mm_max_ps(vmax0, v0);
+            vmin1 = _mm_min_ps(vmin1, v1); vmax1 = _mm_max_ps(vmax1, v1);
+            vmin2 = _mm_min_ps(vmin2, v2); vmax2 = _mm_max_ps(vmax2, v2);
+            vmin3 = _mm_min_ps(vmin3, v3); vmax3 = _mm_max_ps(vmax3, v3);
+        }
+        for (; o + 4 <= mid; o += 4) {
+            const __m128 v = serce_gelu_sse(_mm_loadu_ps(row + o));
+            _mm_storeu_ps(row + o, v);
+            vmin0 = _mm_min_ps(vmin0, v);
+            vmax0 = _mm_max_ps(vmax0, v);
+        }
+        __m128 lmin = _mm_min_ps(_mm_min_ps(vmin0, vmin1), _mm_min_ps(vmin2, vmin3));
+        __m128 lmax = _mm_max_ps(_mm_max_ps(vmax0, vmax1), _mm_max_ps(vmax2, vmax3));
+        lmin = _mm_min_ps(lmin, _mm_movehl_ps(lmin, lmin));
+        lmin = _mm_min_ss(lmin, _mm_shuffle_ps(lmin, lmin, 1));
+        lmax = _mm_max_ps(lmax, _mm_movehl_ps(lmax, lmax));
+        lmax = _mm_max_ss(lmax, _mm_shuffle_ps(lmax, lmax, 1));
+        float mn = _mm_cvtss_f32(lmin), mx = _mm_cvtss_f32(lmax);
+        for (; o < mid; o++) {
+            const float xi = row[o], a = fabsf(xi);
+            const float t = a < 5.199999809f ? a : 5.199999809f;
+            const float relu = xi > 0.0f ? xi : 0.0f;
+            float q = -1.926894765e-04f * t + 1.953326166e-03f;
+            q = q * t + -1.146942843e-03f;
+            q = q * t + -3.167298064e-02f;
+            q = q * t + -9.151717275e-02f;
+            q = q * t + 9.170081019e-01f;
+            q *= q; q *= q; q *= q;
+            const float v = relu - q * t;
+            row[o] = v;
+            if (v < mn) mn = v;
+            if (v > mx) mx = v;
+        }
+        serce_qx_u7_minmax_sse(row, mid, mn, mx, xq + (size_t)r * k4, xmin + r, sx + r);
+    }
+}
+
+static inline void serce_store_gated_ssse3(float *y_base, const float *res_base, int out2, int o, int rows, int cols,
+                                           const int32_t acc[][4], const float *xmin, const float *sx,
+                                           __m128 sw, __m128 cs, __m128 bv, const float *gamma) {
+    if (cols == 4) {
+        if (gamma) {
+            const __m128 vg = _mm_loadu_ps(gamma + o);
+            int r = 0;
+            for (; r + 1 < rows; r += 2) {
+                const __m128 v0 = _mm_add_ps(_mm_mul_ps(_mm_mul_ps(_mm_set1_ps(sx[r]), sw),
+                                                        _mm_cvtepi32_ps(_mm_loadu_si128((const __m128i *)acc[r]))),
+                                             _mm_add_ps(_mm_mul_ps(_mm_set1_ps(xmin[r]), cs), bv));
+                const __m128 v1 = _mm_add_ps(_mm_mul_ps(_mm_mul_ps(_mm_set1_ps(sx[r + 1]), sw),
+                                                        _mm_cvtepi32_ps(_mm_loadu_si128((const __m128i *)acc[r + 1]))),
+                                             _mm_add_ps(_mm_mul_ps(_mm_set1_ps(xmin[r + 1]), cs), bv));
+                const __m128 vr0 = _mm_loadu_ps(res_base + (size_t)r * out2 + o);
+                const __m128 vr1 = _mm_loadu_ps(res_base + (size_t)(r + 1) * out2 + o);
+                _mm_storeu_ps(y_base + (size_t)r * out2 + o, _mm_add_ps(vr0, _mm_mul_ps(v0, vg)));
+                _mm_storeu_ps(y_base + (size_t)(r + 1) * out2 + o, _mm_add_ps(vr1, _mm_mul_ps(v1, vg)));
+            }
+            if (r < rows) {
+                const __m128 v = _mm_add_ps(_mm_mul_ps(_mm_mul_ps(_mm_set1_ps(sx[r]), sw),
+                                                       _mm_cvtepi32_ps(_mm_loadu_si128((const __m128i *)acc[r]))),
+                                            _mm_add_ps(_mm_mul_ps(_mm_set1_ps(xmin[r]), cs), bv));
+                const __m128 vr = _mm_loadu_ps(res_base + (size_t)r * out2 + o);
+                _mm_storeu_ps(y_base + (size_t)r * out2 + o, _mm_add_ps(vr, _mm_mul_ps(v, vg)));
+            }
+        } else {
+            int r = 0;
+            for (; r + 1 < rows; r += 2) {
+                const __m128 v0 = _mm_add_ps(_mm_mul_ps(_mm_mul_ps(_mm_set1_ps(sx[r]), sw),
+                                                        _mm_cvtepi32_ps(_mm_loadu_si128((const __m128i *)acc[r]))),
+                                             _mm_add_ps(_mm_mul_ps(_mm_set1_ps(xmin[r]), cs), bv));
+                const __m128 v1 = _mm_add_ps(_mm_mul_ps(_mm_mul_ps(_mm_set1_ps(sx[r + 1]), sw),
+                                                        _mm_cvtepi32_ps(_mm_loadu_si128((const __m128i *)acc[r + 1]))),
+                                             _mm_add_ps(_mm_mul_ps(_mm_set1_ps(xmin[r + 1]), cs), bv));
+                const __m128 vr0 = _mm_loadu_ps(res_base + (size_t)r * out2 + o);
+                const __m128 vr1 = _mm_loadu_ps(res_base + (size_t)(r + 1) * out2 + o);
+                _mm_storeu_ps(y_base + (size_t)r * out2 + o, _mm_add_ps(vr0, v0));
+                _mm_storeu_ps(y_base + (size_t)(r + 1) * out2 + o, _mm_add_ps(vr1, v1));
+            }
+            if (r < rows) {
+                const __m128 v = _mm_add_ps(_mm_mul_ps(_mm_mul_ps(_mm_set1_ps(sx[r]), sw),
+                                                       _mm_cvtepi32_ps(_mm_loadu_si128((const __m128i *)acc[r]))),
+                                            _mm_add_ps(_mm_mul_ps(_mm_set1_ps(xmin[r]), cs), bv));
+                const __m128 vr = _mm_loadu_ps(res_base + (size_t)r * out2 + o);
+                _mm_storeu_ps(y_base + (size_t)r * out2 + o, _mm_add_ps(vr, v));
+            }
+        }
+    } else {
+        float tmp[4];
+        for (int r = 0; r < rows; r++) {
+            const __m128 v = _mm_add_ps(_mm_mul_ps(_mm_mul_ps(_mm_set1_ps(sx[r]), sw),
+                                                   _mm_cvtepi32_ps(_mm_loadu_si128((const __m128i *)acc[r]))),
+                                        _mm_add_ps(_mm_mul_ps(_mm_set1_ps(xmin[r]), cs), bv));
+            _mm_storeu_ps(tmp, v);
+            const float *rr = res_base + (size_t)r * out2 + o;
+            float *yr = y_base + (size_t)r * out2 + o;
+            if (gamma)
+                for (int c = 0; c < cols; c++) yr[c] = rr[c] + gamma[o + c] * tmp[c];
+            else
+                for (int c = 0; c < cols; c++) yr[c] = rr[c] + tmp[c];
+        }
+    }
+}
+
+static inline void serce_ffn_gelu_gated_ssse3(const linear_t *w1, const linear_t *w2, const float *x, const float *res,
+                                              const float *gamma, float norm_mean, const float *norm_g,
+                                              const float *norm_b, int T, float *y) {
+    const int in1 = w1->in, k4_1 = (in1 + 3) / 4, mid = w1->out, out1_pad = w1->out_pad;
+    const int k4_2 = (mid + 3) / 4, out2 = w2->out, out2_pad = w2->out_pad;
+    const int is_s6_1 = w1->qtype == SERCE_DT_S6_COL;
+    const int is_s6_2 = w2->qtype == SERCE_DT_S6_COL;
+    const int mid_stride = (mid & 63) == 0 ? mid + 4 : mid;
+    const int R_BLK = is_s6_1 ? (mid <= 256 ? 25 : (mid <= 512 ? 15 : 10))
+                              : (mid <= 256 ? 24 : (mid <= 512 ? 16 : 12));
+    float tile_mid[8448];
+    uint32_t xq[3200];
+    float xmin[25], sx[25], bias_z[4] = {0};
+
+    for (int t0 = 0; t0 < T; t0 += R_BLK) {
+        const int rows = T - t0 < R_BLK ? T - t0 : R_BLK;
+        if (norm_g)
+            serce_qx_norm_u7_sse(x + (size_t)t0 * in1, rows, in1, norm_mean, norm_g, norm_b, xq, xmin, sx);
+        else
+            serce_qx_u7_sse(x + (size_t)t0 * in1, rows, in1, xq, xmin, sx);
+
+        for (int o = 0; o < out1_pad; o += 4) {
+            const int cols = mid - o < 4 ? mid - o : 4;
+            const int8_t *wpp = w1->qw + (size_t)o * k4_1 * 4;
+            const __m128 swv = _mm_loadu_ps(w1->sw + o), csv = _mm_loadu_ps(w1->wcs + o);
+            __m128 bv = _mm_setzero_ps();
+            if (w1->b) {
+                if (cols == 4) bv = _mm_loadu_ps(w1->b + o);
+                else memcpy(bias_z, w1->b + o, sizeof(float) * (size_t)cols), bv = _mm_loadu_ps(bias_z);
+            }
+            int t = 0;
+            if (is_s6_1) {
+                int32_t acc5[5][4];
+                for (; t + 5 <= rows; t += 5) {
+                    serce_qgemm_w6_5x4_ssse3(xq + (size_t)t * k4_1, k4_1, wpp, acc5);
+                    serce_dequant_q4_sse(tile_mid + (size_t)t * mid_stride + o, mid_stride, 5, cols, acc5, xmin + t, sx + t, swv, csv, bv, 0);
+                }
+                int32_t acc1[1][4];
+                for (; t < rows; t++) {
+                    serce_qgemm_1x4_ssse3(xq + (size_t)t * k4_1, k4_1, wpp, 1, acc1[0]);
+                    serce_dequant_q4_sse(tile_mid + (size_t)t * mid_stride + o, mid_stride, 1, cols, acc1, xmin + t, sx + t, swv, csv, bv, 0);
+                }
+            } else {
+                int32_t acc8[8][4];
+                for (; t + 8 <= rows; t += 8) {
+                    serce_qgemm_w8_8x4_ssse3(xq + (size_t)t * k4_1, k4_1, wpp, acc8);
+                    serce_dequant_q4_sse(tile_mid + (size_t)t * mid_stride + o, mid_stride, 8, cols, acc8, xmin + t, sx + t, swv, csv, bv, 0);
+                }
+                int32_t acc4[4][4];
+                if (t + 4 <= rows) {
+                    serce_qgemm_w8_4x4_ssse3(xq + (size_t)t * k4_1, k4_1, wpp, acc4);
+                    serce_dequant_q4_sse(tile_mid + (size_t)t * mid_stride + o, mid_stride, 4, cols, acc4, xmin + t, sx + t, swv, csv, bv, 0);
+                    t += 4;
+                }
+                int32_t acc1[1][4];
+                for (; t < rows; t++) {
+                    serce_qgemm_1x4_ssse3(xq + (size_t)t * k4_1, k4_1, wpp, 0, acc1[0]);
+                    serce_dequant_q4_sse(tile_mid + (size_t)t * mid_stride + o, mid_stride, 1, cols, acc1, xmin + t, sx + t, swv, csv, bv, 0);
+                }
+            }
+        }
+        serce_gelu_qx_u7_sse(tile_mid, mid_stride, rows, mid, xq, xmin, sx);
+        const float *res_base = res + (size_t)t0 * out2;
+        float *y_base = y + (size_t)t0 * out2;
+        for (int o = 0; o < out2_pad; o += 4) {
+            const int cols = out2 - o < 4 ? out2 - o : 4;
+            const int8_t *wpp = w2->qw + (size_t)o * k4_2 * 4;
+            const __m128 swv = _mm_loadu_ps(w2->sw + o), csv = _mm_loadu_ps(w2->wcs + o);
+            __m128 bv = _mm_setzero_ps();
+            if (w2->b) {
+                if (cols == 4) bv = _mm_loadu_ps(w2->b + o);
+                else memcpy(bias_z, w2->b + o, sizeof(float) * (size_t)cols), bv = _mm_loadu_ps(bias_z);
+            }
+            int t = 0;
+            if (is_s6_2) {
+                int32_t acc5[5][4];
+                for (; t + 5 <= rows; t += 5) {
+                    serce_qgemm_w6_5x4_ssse3(xq + (size_t)t * k4_2, k4_2, wpp, acc5);
+                    serce_store_gated_ssse3(y_base + (size_t)t * out2, res_base + (size_t)t * out2, out2, o, 5, cols, acc5,
+                                            xmin + t, sx + t, swv, csv, bv, gamma);
+                }
+                int32_t acc1[1][4];
+                for (; t < rows; t++) {
+                    serce_qgemm_1x4_ssse3(xq + (size_t)t * k4_2, k4_2, wpp, 1, acc1[0]);
+                    serce_store_gated_ssse3(y_base + (size_t)t * out2, res_base + (size_t)t * out2, out2, o, 1, cols, acc1,
+                                            xmin + t, sx + t, swv, csv, bv, gamma);
+                }
+            } else {
+                int32_t acc8[8][4];
+                for (; t + 8 <= rows; t += 8) {
+                    serce_qgemm_w8_8x4_ssse3(xq + (size_t)t * k4_2, k4_2, wpp, acc8);
+                    serce_store_gated_ssse3(y_base + (size_t)t * out2, res_base + (size_t)t * out2, out2, o, 8, cols, acc8,
+                                            xmin + t, sx + t, swv, csv, bv, gamma);
+                }
+                int32_t acc4[4][4];
+                if (t + 4 <= rows) {
+                    serce_qgemm_w8_4x4_ssse3(xq + (size_t)t * k4_2, k4_2, wpp, acc4);
+                    serce_store_gated_ssse3(y_base + (size_t)t * out2, res_base + (size_t)t * out2, out2, o, 4, cols, acc4,
+                                            xmin + t, sx + t, swv, csv, bv, gamma);
+                    t += 4;
+                }
+                int32_t acc1[1][4];
+                for (; t < rows; t++) {
+                    serce_qgemm_1x4_ssse3(xq + (size_t)t * k4_2, k4_2, wpp, 0, acc1[0]);
+                    serce_store_gated_ssse3(y_base + (size_t)t * out2, res_base + (size_t)t * out2, out2, o, 1, cols, acc1,
+                                            xmin + t, sx + t, swv, csv, bv, gamma);
+                }
+            }
+        }
+    }
+}
+
 #elif defined(__SSE2__)
 static inline void serce_qx_s16_sse2(const float *restrict x, int T, int in, uint32_t *restrict xq, float *restrict sx) {
     const int k2 = (in + 1) / 2;
@@ -1183,6 +1922,276 @@ static inline void serce_linear_q_sse2(const linear_t *l, const float *x, int T,
     if (xq != stack_xq) free(xq);
 }
 
+static inline void serce_qx_s16_amax_sse2(const float *restrict xr, int in, float amax,
+                                          uint32_t *restrict xq_u32, float *restrict out_sx) {
+    const int k2 = (in + 1) / 2;
+    const __m128 v127 = _mm_set1_ps(127.0f), vn127 = _mm_set1_ps(-127.0f);
+    int16_t *dst = (int16_t *)xq_u32;
+    if (amax < 1e-12f) amax = 1e-12f;
+    *out_sx = amax * (1.0f / 127.0f);
+    const float inv = 127.0f / amax;
+    const __m128 vinv = _mm_set1_ps(inv);
+    int i = 0;
+    for (; i + 8 <= in; i += 8) {
+        const __m128 q0 = _mm_min_ps(_mm_max_ps(_mm_mul_ps(_mm_loadu_ps(xr + i), vinv), vn127), v127);
+        const __m128 q1 = _mm_min_ps(_mm_max_ps(_mm_mul_ps(_mm_loadu_ps(xr + i + 4), vinv), vn127), v127);
+        _mm_storeu_si128((__m128i *)(dst + i), _mm_packs_epi32(_mm_cvtps_epi32(q0), _mm_cvtps_epi32(q1)));
+    }
+    for (; i < in; i++) {
+        const int q = (int)lrintf(xr[i] * inv);
+        dst[i] = (int16_t)(q > 127 ? 127 : (q < -127 ? -127 : q));
+    }
+    if (i < k2 * 2) dst[i] = 0;
+}
+
+static inline void serce_qx_norm_s16_sse2(const float *restrict x, int T, int in, float mean,
+                                          const float *restrict g_eff, const float *restrict b,
+                                          uint32_t *restrict xq_u32, float *restrict sx_arr) {
+    const int k2 = (in + 1) / 2;
+    const __m128 vm = _mm_set1_ps(mean);
+    const __m128 vabs = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+    float tmp_row[512];
+    for (int t = 0; t < T; t++) {
+        const float *xr = x + (size_t)t * in;
+        __m128 vamax = _mm_set1_ps(1e-12f);
+        int i = 0;
+        for (; i + 4 <= in; i += 4) {
+            const __m128 v = _mm_add_ps(_mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(xr + i), vm),
+                                                   _mm_loadu_ps(g_eff + i)),
+                                        _mm_loadu_ps(b + i));
+            _mm_storeu_ps(tmp_row + i, v);
+            vamax = _mm_max_ps(vamax, _mm_and_ps(v, vabs));
+        }
+        vamax = _mm_max_ps(vamax, _mm_movehl_ps(vamax, vamax));
+        vamax = _mm_max_ss(vamax, _mm_shuffle_ps(vamax, vamax, 1));
+        float amax = _mm_cvtss_f32(vamax);
+        for (; i < in; i++) {
+            const float v = (xr[i] - mean) * g_eff[i] + b[i];
+            tmp_row[i] = v;
+            const float av = fabsf(v);
+            if (av > amax) amax = av;
+        }
+        serce_qx_s16_amax_sse2(tmp_row, in, amax, xq_u32 + (size_t)t * k2, sx_arr + t);
+    }
+}
+
+static inline __m128 serce_gelu_sse2(__m128 xi) {
+    const __m128 vc = _mm_set1_ps(5.199999809f);
+    const __m128 vz = _mm_setzero_ps();
+    const __m128 vabs = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+    const __m128 t = _mm_min_ps(_mm_and_ps(xi, vabs), vc);
+    const __m128 relu = _mm_max_ps(xi, vz);
+    __m128 q = _mm_add_ps(_mm_mul_ps(_mm_set1_ps(-1.926894765e-04f), t), _mm_set1_ps(1.953326166e-03f));
+    q = _mm_add_ps(_mm_mul_ps(q, t), _mm_set1_ps(-1.146942843e-03f));
+    q = _mm_add_ps(_mm_mul_ps(q, t), _mm_set1_ps(-3.167298064e-02f));
+    q = _mm_add_ps(_mm_mul_ps(q, t), _mm_set1_ps(-9.151717275e-02f));
+    q = _mm_add_ps(_mm_mul_ps(q, t), _mm_set1_ps(9.170081019e-01f));
+    q = _mm_mul_ps(q, q);
+    q = _mm_mul_ps(q, q);
+    q = _mm_mul_ps(q, q);
+    return _mm_sub_ps(relu, _mm_mul_ps(q, t));
+}
+
+static inline void serce_gelu_qx_s16_sse2(float *tile_mid, int mid_stride, int rows, int mid,
+                                          uint32_t *xq, float *sx) {
+    const int k2 = (mid + 1) / 2;
+    const __m128 vc = _mm_set1_ps(5.199999809f);
+    const __m128 vz = _mm_setzero_ps();
+    const __m128 vabs = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+    const __m128 c5 = _mm_set1_ps(-1.926894765e-04f), c4 = _mm_set1_ps(1.953326166e-03f);
+    const __m128 c3 = _mm_set1_ps(-1.146942843e-03f), c2 = _mm_set1_ps(-3.167298064e-02f);
+    const __m128 c1 = _mm_set1_ps(-9.151717275e-02f), c0 = _mm_set1_ps(9.170081019e-01f);
+    const __m128 vfloor = _mm_set1_ps(1e-12f);
+    for (int r = 0; r < rows; r++) {
+        float *row = tile_mid + (size_t)r * mid_stride;
+        __m128 vamax0 = vfloor, vamax1 = vfloor, vamax2 = vfloor, vamax3 = vfloor;
+        int o = 0;
+        for (; o + 16 <= mid; o += 16) {
+            const __m128 x0 = _mm_loadu_ps(row + o), x1 = _mm_loadu_ps(row + o + 4);
+            const __m128 x2 = _mm_loadu_ps(row + o + 8), x3 = _mm_loadu_ps(row + o + 12);
+            const __m128 t0 = _mm_min_ps(_mm_and_ps(x0, vabs), vc);
+            const __m128 t1 = _mm_min_ps(_mm_and_ps(x1, vabs), vc);
+            const __m128 t2 = _mm_min_ps(_mm_and_ps(x2, vabs), vc);
+            const __m128 t3 = _mm_min_ps(_mm_and_ps(x3, vabs), vc);
+            const __m128 r0 = _mm_max_ps(x0, vz), r1 = _mm_max_ps(x1, vz);
+            const __m128 r2 = _mm_max_ps(x2, vz), r3 = _mm_max_ps(x3, vz);
+            __m128 q0 = _mm_add_ps(_mm_mul_ps(c5, t0), c4), q1 = _mm_add_ps(_mm_mul_ps(c5, t1), c4);
+            __m128 q2 = _mm_add_ps(_mm_mul_ps(c5, t2), c4), q3 = _mm_add_ps(_mm_mul_ps(c5, t3), c4);
+            q0 = _mm_add_ps(_mm_mul_ps(q0, t0), c3); q1 = _mm_add_ps(_mm_mul_ps(q1, t1), c3);
+            q2 = _mm_add_ps(_mm_mul_ps(q2, t2), c3); q3 = _mm_add_ps(_mm_mul_ps(q3, t3), c3);
+            q0 = _mm_add_ps(_mm_mul_ps(q0, t0), c2); q1 = _mm_add_ps(_mm_mul_ps(q1, t1), c2);
+            q2 = _mm_add_ps(_mm_mul_ps(q2, t2), c2); q3 = _mm_add_ps(_mm_mul_ps(q3, t3), c2);
+            q0 = _mm_add_ps(_mm_mul_ps(q0, t0), c1); q1 = _mm_add_ps(_mm_mul_ps(q1, t1), c1);
+            q2 = _mm_add_ps(_mm_mul_ps(q2, t2), c1); q3 = _mm_add_ps(_mm_mul_ps(q3, t3), c1);
+            q0 = _mm_add_ps(_mm_mul_ps(q0, t0), c0); q1 = _mm_add_ps(_mm_mul_ps(q1, t1), c0);
+            q2 = _mm_add_ps(_mm_mul_ps(q2, t2), c0); q3 = _mm_add_ps(_mm_mul_ps(q3, t3), c0);
+            q0 = _mm_mul_ps(q0, q0); q1 = _mm_mul_ps(q1, q1);
+            q2 = _mm_mul_ps(q2, q2); q3 = _mm_mul_ps(q3, q3);
+            q0 = _mm_mul_ps(q0, q0); q1 = _mm_mul_ps(q1, q1);
+            q2 = _mm_mul_ps(q2, q2); q3 = _mm_mul_ps(q3, q3);
+            q0 = _mm_mul_ps(q0, q0); q1 = _mm_mul_ps(q1, q1);
+            q2 = _mm_mul_ps(q2, q2); q3 = _mm_mul_ps(q3, q3);
+            const __m128 v0 = _mm_sub_ps(r0, _mm_mul_ps(q0, t0));
+            const __m128 v1 = _mm_sub_ps(r1, _mm_mul_ps(q1, t1));
+            const __m128 v2 = _mm_sub_ps(r2, _mm_mul_ps(q2, t2));
+            const __m128 v3 = _mm_sub_ps(r3, _mm_mul_ps(q3, t3));
+            _mm_storeu_ps(row + o, v0);
+            _mm_storeu_ps(row + o + 4, v1);
+            _mm_storeu_ps(row + o + 8, v2);
+            _mm_storeu_ps(row + o + 12, v3);
+            vamax0 = _mm_max_ps(vamax0, _mm_and_ps(v0, vabs));
+            vamax1 = _mm_max_ps(vamax1, _mm_and_ps(v1, vabs));
+            vamax2 = _mm_max_ps(vamax2, _mm_and_ps(v2, vabs));
+            vamax3 = _mm_max_ps(vamax3, _mm_and_ps(v3, vabs));
+        }
+        for (; o + 4 <= mid; o += 4) {
+            const __m128 v = serce_gelu_sse2(_mm_loadu_ps(row + o));
+            _mm_storeu_ps(row + o, v);
+            vamax0 = _mm_max_ps(vamax0, _mm_and_ps(v, vabs));
+        }
+        __m128 vm = _mm_max_ps(_mm_max_ps(vamax0, vamax1), _mm_max_ps(vamax2, vamax3));
+        vm = _mm_max_ps(vm, _mm_movehl_ps(vm, vm));
+        vm = _mm_max_ss(vm, _mm_shuffle_ps(vm, vm, 1));
+        float amax = _mm_cvtss_f32(vm);
+        for (; o < mid; o++) {
+            const float xi = row[o], a = fabsf(xi);
+            const float t = a < 5.199999809f ? a : 5.199999809f;
+            const float relu = xi > 0.0f ? xi : 0.0f;
+            float q = -1.926894765e-04f * t + 1.953326166e-03f;
+            q = q * t + -1.146942843e-03f;
+            q = q * t + -3.167298064e-02f;
+            q = q * t + -9.151717275e-02f;
+            q = q * t + 9.170081019e-01f;
+            q *= q; q *= q; q *= q;
+            const float v = relu - q * t;
+            row[o] = v;
+            const float av = fabsf(v);
+            if (av > amax) amax = av;
+        }
+        serce_qx_s16_amax_sse2(row, mid, amax, xq + (size_t)r * k2, sx + r);
+    }
+}
+
+static inline void serce_store_gated_sse2(float *y_base, const float *res_base, int out2, int o, int rows, int cols,
+                                          const int32_t acc[][8], const float *sx,
+                                          __m128 sw0, __m128 sw1, __m128 b0v, __m128 b1v, const float *gamma) {
+    if (cols == 8) {
+        if (gamma) {
+            const __m128 vg0 = _mm_loadu_ps(gamma + o), vg1 = _mm_loadu_ps(gamma + o + 4);
+            for (int r = 0; r < rows; r++) {
+                const __m128 vsx = _mm_set1_ps(sx[r]);
+                const __m128 v0 = _mm_add_ps(_mm_mul_ps(_mm_mul_ps(vsx, sw0), _mm_cvtepi32_ps(_mm_loadu_si128((const __m128i *)acc[r]))), b0v);
+                const __m128 v1 = _mm_add_ps(_mm_mul_ps(_mm_mul_ps(vsx, sw1), _mm_cvtepi32_ps(_mm_loadu_si128((const __m128i *)(acc[r] + 4)))), b1v);
+                const float *rr = res_base + (size_t)r * out2 + o;
+                float *yr = y_base + (size_t)r * out2 + o;
+                _mm_storeu_ps(yr, _mm_add_ps(_mm_loadu_ps(rr), _mm_mul_ps(v0, vg0)));
+                _mm_storeu_ps(yr + 4, _mm_add_ps(_mm_loadu_ps(rr + 4), _mm_mul_ps(v1, vg1)));
+            }
+        } else {
+            for (int r = 0; r < rows; r++) {
+                const __m128 vsx = _mm_set1_ps(sx[r]);
+                const __m128 v0 = _mm_add_ps(_mm_mul_ps(_mm_mul_ps(vsx, sw0), _mm_cvtepi32_ps(_mm_loadu_si128((const __m128i *)acc[r]))), b0v);
+                const __m128 v1 = _mm_add_ps(_mm_mul_ps(_mm_mul_ps(vsx, sw1), _mm_cvtepi32_ps(_mm_loadu_si128((const __m128i *)(acc[r] + 4)))), b1v);
+                const float *rr = res_base + (size_t)r * out2 + o;
+                float *yr = y_base + (size_t)r * out2 + o;
+                _mm_storeu_ps(yr, _mm_add_ps(_mm_loadu_ps(rr), v0));
+                _mm_storeu_ps(yr + 4, _mm_add_ps(_mm_loadu_ps(rr + 4), v1));
+            }
+        }
+    } else {
+        float tmp[8];
+        for (int r = 0; r < rows; r++) {
+            const __m128 vsx = _mm_set1_ps(sx[r]);
+            const __m128 v0 = _mm_add_ps(_mm_mul_ps(_mm_mul_ps(vsx, sw0), _mm_cvtepi32_ps(_mm_loadu_si128((const __m128i *)acc[r]))), b0v);
+            const __m128 v1 = _mm_add_ps(_mm_mul_ps(_mm_mul_ps(vsx, sw1), _mm_cvtepi32_ps(_mm_loadu_si128((const __m128i *)(acc[r] + 4)))), b1v);
+            _mm_storeu_ps(tmp, v0);
+            _mm_storeu_ps(tmp + 4, v1);
+            const float *rr = res_base + (size_t)r * out2 + o;
+            float *yr = y_base + (size_t)r * out2 + o;
+            if (gamma)
+                for (int c = 0; c < cols; c++) yr[c] = rr[c] + gamma[o + c] * tmp[c];
+            else
+                for (int c = 0; c < cols; c++) yr[c] = rr[c] + tmp[c];
+        }
+    }
+}
+
+static inline void serce_ffn_gelu_gated_sse2(const linear_t *w1, const linear_t *w2, const float *x, const float *res,
+                                             const float *gamma, float norm_mean, const float *norm_g,
+                                             const float *norm_b, int T, float *y) {
+    const int in1 = w1->in, k2_1 = (in1 + 1) / 2, mid = w1->out, out1_pad = w1->out_pad;
+    const int k2_2 = (mid + 1) / 2, out2 = w2->out, out2_pad = w2->out_pad;
+    const int mid_stride = (mid & 63) == 0 ? mid + 4 : mid;
+    const int R_BLK = mid <= 256 ? 25 : (mid <= 512 ? 15 : 10);
+    float tile_mid[8448];
+    uint32_t xq[6400];
+    float sx[25], bias_z[8] = {0};
+
+    for (int t0 = 0; t0 < T; t0 += R_BLK) {
+        const int rows = T - t0 < R_BLK ? T - t0 : R_BLK;
+        if (norm_g)
+            serce_qx_norm_s16_sse2(x + (size_t)t0 * in1, rows, in1, norm_mean, norm_g, norm_b, xq, sx);
+        else
+            serce_qx_s16_sse2(x + (size_t)t0 * in1, rows, in1, xq, sx);
+
+        for (int o = 0; o < out1_pad; o += 8) {
+            const int cols = mid - o < 8 ? mid - o : 8;
+            const int16_t *wpp = (const int16_t *)w1->qw + (size_t)o * k2_1 * 2;
+            const __m128 sw0 = _mm_loadu_ps(w1->sw + o), sw1 = _mm_loadu_ps(w1->sw + o + 4);
+            __m128 b0v = _mm_setzero_ps(), b1v = b0v;
+            if (w1->b) {
+                if (cols == 8) b0v = _mm_loadu_ps(w1->b + o), b1v = _mm_loadu_ps(w1->b + o + 4);
+                else {
+                    memset(bias_z, 0, sizeof bias_z);
+                    memcpy(bias_z, w1->b + o, sizeof(float) * (size_t)cols);
+                    b0v = _mm_loadu_ps(bias_z), b1v = _mm_loadu_ps(bias_z + 4);
+                }
+            }
+            int t = 0;
+            int32_t acc5[5][8];
+            for (; t + 5 <= rows; t += 5) {
+                serce_qgemm_w8_5x8_sse2(xq + (size_t)t * k2_1, k2_1, wpp, acc5);
+                serce_dequant_q8_sse2(tile_mid + (size_t)t * mid_stride + o, mid_stride, 5, cols, acc5, sx + t, sw0, sw1, b0v, b1v, 0);
+            }
+            int32_t acc1[1][8];
+            for (; t < rows; t++) {
+                serce_qgemm_1x8_sse2(xq + (size_t)t * k2_1, k2_1, wpp, acc1[0]);
+                serce_dequant_q8_sse2(tile_mid + (size_t)t * mid_stride + o, mid_stride, 1, cols, acc1, sx + t, sw0, sw1, b0v, b1v, 0);
+            }
+        }
+        serce_gelu_qx_s16_sse2(tile_mid, mid_stride, rows, mid, xq, sx);
+        const float *res_base = res + (size_t)t0 * out2;
+        float *y_base = y + (size_t)t0 * out2;
+        for (int o = 0; o < out2_pad; o += 8) {
+            const int cols = out2 - o < 8 ? out2 - o : 8;
+            const int16_t *wpp = (const int16_t *)w2->qw + (size_t)o * k2_2 * 2;
+            const __m128 sw0 = _mm_loadu_ps(w2->sw + o), sw1 = _mm_loadu_ps(w2->sw + o + 4);
+            __m128 b0v = _mm_setzero_ps(), b1v = b0v;
+            if (w2->b) {
+                if (cols == 8) b0v = _mm_loadu_ps(w2->b + o), b1v = _mm_loadu_ps(w2->b + o + 4);
+                else {
+                    memset(bias_z, 0, sizeof bias_z);
+                    memcpy(bias_z, w2->b + o, sizeof(float) * (size_t)cols);
+                    b0v = _mm_loadu_ps(bias_z), b1v = _mm_loadu_ps(bias_z + 4);
+                }
+            }
+            int t = 0;
+            int32_t acc5[5][8];
+            for (; t + 5 <= rows; t += 5) {
+                serce_qgemm_w8_5x8_sse2(xq + (size_t)t * k2_2, k2_2, wpp, acc5);
+                serce_store_gated_sse2(y_base + (size_t)t * out2, res_base + (size_t)t * out2, out2, o, 5, cols, acc5,
+                                       sx + t, sw0, sw1, b0v, b1v, gamma);
+            }
+            int32_t acc1[1][8];
+            for (; t < rows; t++) {
+                serce_qgemm_1x8_sse2(xq + (size_t)t * k2_2, k2_2, wpp, acc1[0]);
+                serce_store_gated_sse2(y_base + (size_t)t * out2, res_base + (size_t)t * out2, out2, o, 1, cols, acc1,
+                                       sx + t, sw0, sw1, b0v, b1v, gamma);
+            }
+        }
+    }
+}
+
 #elif defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
 static inline void serce_qx_s8_neon(const float *x, int T, int in, int kpad, int8_t *xq, float *sx) {
     const float32x4_t vhalf = vdupq_n_f32(0.5f), vmhalf = vdupq_n_f32(-0.5f), vz = vdupq_n_f32(0.0f);
@@ -1318,7 +2327,548 @@ static inline void serce_linear_q_sdot(const linear_t *l, const float *x, int T,
     if (sx != stack_sx) free(sx);
 }
 
+static inline void serce_qx_norm_s8_neon(const float *x, int T, int in, int xq_stride, float norm_mean,
+                                         const float *norm_g, const float *norm_b, int8_t *xq, float *sx) {
+    const float32x4_t vhalf = vdupq_n_f32(0.5f), vmhalf = vdupq_n_f32(-0.5f), vz = vdupq_n_f32(0.0f);
+    const float32x4_t vmean = vdupq_n_f32(norm_mean);
+    float tmp[512];
+    for (int t = 0; t < T; t++) {
+        const float *xr = x + (size_t)t * in;
+        int8_t *dst = xq + (size_t)t * xq_stride;
+        float32x4_t vm = vdupq_n_f32(1e-12f);
+        int i = 0;
+        for (; i + 4 <= in; i += 4) {
+            const float32x4_t v = vmlaq_f32(vld1q_f32(norm_b + i), vsubq_f32(vld1q_f32(xr + i), vmean),
+                                            vld1q_f32(norm_g + i));
+            vst1q_f32(tmp + i, v);
+            vm = vmaxq_f32(vm, vabsq_f32(v));
+        }
+        const float32x2_t m2 = vmax_f32(vget_low_f32(vm), vget_high_f32(vm));
+        float amax = vget_lane_f32(vpmax_f32(m2, m2), 0);
+        for (; i < in; i++) {
+            const float v = (xr[i] - norm_mean) * norm_g[i] + norm_b[i];
+            tmp[i] = v;
+            const float av = fabsf(v);
+            if (av > amax) amax = av;
+        }
+        sx[t] = amax / 127.0f;
+        const float inv = 127.0f / amax;
+        const float32x4_t vinv = vdupq_n_f32(inv);
+        i = 0;
+        for (; i + 8 <= in; i += 8) {
+            const float32x4_t f0 = vmulq_f32(vld1q_f32(tmp + i), vinv);
+            const float32x4_t f1 = vmulq_f32(vld1q_f32(tmp + i + 4), vinv);
+            const int32x4_t q0 = vcvtq_s32_f32(vaddq_f32(f0, vbslq_f32(vcltq_f32(f0, vz), vmhalf, vhalf)));
+            const int32x4_t q1 = vcvtq_s32_f32(vaddq_f32(f1, vbslq_f32(vcltq_f32(f1, vz), vmhalf, vhalf)));
+            vst1_s8(dst + i, vqmovn_s16(vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1))));
+        }
+        for (; i < in; i++) {
+            int q = (int)lrintf(tmp[i] * inv);
+            dst[i] = (int8_t)(q > 127 ? 127 : (q < -127 ? -127 : q));
+        }
+        for (; i < xq_stride; i++) dst[i] = 0;
+    }
+}
+
+static inline void serce_gelu_qx_s8_neon(const float *mid_buf, int mid_stride, int T, int mid, int xq_stride,
+                                         int8_t *xq, float *sx) {
+    const float C = 5.199999809f;
+    const float32x4_t vc = vdupq_n_f32(C), vz = vdupq_n_f32(0.0f);
+    const float32x4_t vhalf = vdupq_n_f32(0.5f), vmhalf = vdupq_n_f32(-0.5f);
+    const float32x4_t c5 = vdupq_n_f32(-1.926894765e-04f), c4 = vdupq_n_f32(1.953326166e-03f);
+    const float32x4_t c3 = vdupq_n_f32(-1.146942843e-03f), c2 = vdupq_n_f32(-3.167298064e-02f);
+    const float32x4_t c1 = vdupq_n_f32(-9.151717275e-02f), c0 = vdupq_n_f32(9.170081019e-01f);
+    float tmp[640];
+    for (int t = 0; t < T; t++) {
+        const float *xr = mid_buf + (size_t)t * mid_stride;
+        int8_t *dst = xq + (size_t)t * xq_stride;
+        float32x4_t vm = vdupq_n_f32(1e-12f);
+        int i = 0;
+        for (; i + 8 <= mid; i += 8) {
+            const float32x4_t x0 = vld1q_f32(xr + i), x1 = vld1q_f32(xr + i + 4);
+            const float32x4_t t0 = vminq_f32(vabsq_f32(x0), vc), t1 = vminq_f32(vabsq_f32(x1), vc);
+            const float32x4_t r0 = vmaxq_f32(x0, vz), r1 = vmaxq_f32(x1, vz);
+            float32x4_t q0 = vmlaq_f32(c4, c5, t0), q1 = vmlaq_f32(c4, c5, t1);
+            q0 = vmlaq_f32(c3, q0, t0); q1 = vmlaq_f32(c3, q1, t1);
+            q0 = vmlaq_f32(c2, q0, t0); q1 = vmlaq_f32(c2, q1, t1);
+            q0 = vmlaq_f32(c1, q0, t0); q1 = vmlaq_f32(c1, q1, t1);
+            q0 = vmlaq_f32(c0, q0, t0); q1 = vmlaq_f32(c0, q1, t1);
+            q0 = vmulq_f32(q0, q0); q1 = vmulq_f32(q1, q1);
+            q0 = vmulq_f32(q0, q0); q1 = vmulq_f32(q1, q1);
+            q0 = vmulq_f32(q0, q0); q1 = vmulq_f32(q1, q1);
+            const float32x4_t g0 = vmlsq_f32(r0, q0, t0), g1 = vmlsq_f32(r1, q1, t1);
+            vst1q_f32(tmp + i, g0); vst1q_f32(tmp + i + 4, g1);
+            vm = vmaxq_f32(vm, vmaxq_f32(vabsq_f32(g0), vabsq_f32(g1)));
+        }
+        for (; i + 4 <= mid; i += 4) {
+            const float32x4_t x0 = vld1q_f32(xr + i);
+            const float32x4_t t0 = vminq_f32(vabsq_f32(x0), vc), r0 = vmaxq_f32(x0, vz);
+            float32x4_t q0 = vmlaq_f32(c4, c5, t0);
+            q0 = vmlaq_f32(c3, q0, t0); q0 = vmlaq_f32(c2, q0, t0);
+            q0 = vmlaq_f32(c1, q0, t0); q0 = vmlaq_f32(c0, q0, t0);
+            q0 = vmulq_f32(q0, q0); q0 = vmulq_f32(q0, q0); q0 = vmulq_f32(q0, q0);
+            const float32x4_t g0 = vmlsq_f32(r0, q0, t0);
+            vst1q_f32(tmp + i, g0);
+            vm = vmaxq_f32(vm, vabsq_f32(g0));
+        }
+        const float32x2_t m2 = vmax_f32(vget_low_f32(vm), vget_high_f32(vm));
+        float amax = vget_lane_f32(vpmax_f32(m2, m2), 0);
+        for (; i < mid; i++) {
+            const float xi = xr[i], a = fabsf(xi), tv = a < C ? a : C, rv = xi > 0.0f ? xi : 0.0f;
+            float q = -1.926894765e-04f * tv + 1.953326166e-03f;
+            q = q * tv + -1.146942843e-03f; q = q * tv + -3.167298064e-02f;
+            q = q * tv + -9.151717275e-02f; q = q * tv + 9.170081019e-01f;
+            q *= q; q *= q; q *= q;
+            const float g = rv - q * tv;
+            tmp[i] = g;
+            const float ag = fabsf(g);
+            if (ag > amax) amax = ag;
+        }
+        sx[t] = amax / 127.0f;
+        const float inv = 127.0f / amax;
+        const float32x4_t vinv = vdupq_n_f32(inv);
+        i = 0;
+        for (; i + 8 <= mid; i += 8) {
+            const float32x4_t f0 = vmulq_f32(vld1q_f32(tmp + i), vinv);
+            const float32x4_t f1 = vmulq_f32(vld1q_f32(tmp + i + 4), vinv);
+            const int32x4_t q0 = vcvtq_s32_f32(vaddq_f32(f0, vbslq_f32(vcltq_f32(f0, vz), vmhalf, vhalf)));
+            const int32x4_t q1 = vcvtq_s32_f32(vaddq_f32(f1, vbslq_f32(vcltq_f32(f1, vz), vmhalf, vhalf)));
+            vst1_s8(dst + i, vqmovn_s16(vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1))));
+        }
+        for (; i < mid; i++) {
+            int q = (int)lrintf(tmp[i] * inv);
+            dst[i] = (int8_t)(q > 127 ? 127 : (q < -127 ? -127 : q));
+        }
+        for (; i < xq_stride; i++) dst[i] = 0;
+    }
+}
+
+static inline void serce_store_gated_neon(float *y, const float *res, int out, int o, int rows, int cols,
+                                          const int32_t acc[4][8], const float *sx, float32x4_t sw0, float32x4_t sw1,
+                                          float32x4_t b0v, float32x4_t b1v, float32x4_t g0v, float32x4_t g1v, int has_g) {
+    for (int r = 0; r < rows; r++) {
+        const float32x4_t vsx = vdupq_n_f32(sx[r]);
+        float32x4_t v0 = vmlaq_f32(b0v, vcvtq_f32_s32(vld1q_s32(acc[r])), vmulq_f32(vsx, sw0));
+        float32x4_t v1 = vmlaq_f32(b1v, vcvtq_f32_s32(vld1q_s32(acc[r] + 4)), vmulq_f32(vsx, sw1));
+        const float *rr = res + (size_t)r * out + o;
+        float *yr = y + (size_t)r * out + o;
+        if (cols == 8) {
+            if (has_g) {
+                v0 = vmlaq_f32(vld1q_f32(rr), g0v, v0);
+                v1 = vmlaq_f32(vld1q_f32(rr + 4), g1v, v1);
+            } else {
+                v0 = vaddq_f32(vld1q_f32(rr), v0);
+                v1 = vaddq_f32(vld1q_f32(rr + 4), v1);
+            }
+            vst1q_f32(yr, v0);
+            vst1q_f32(yr + 4, v1);
+        } else {
+            float tmp[8], gv[8];
+            vst1q_f32(tmp, v0); vst1q_f32(tmp + 4, v1);
+            if (has_g) {
+                vst1q_f32(gv, g0v); vst1q_f32(gv + 4, g1v);
+                for (int c = 0; c < cols; c++) yr[c] = rr[c] + gv[c] * tmp[c];
+            } else {
+                for (int c = 0; c < cols; c++) yr[c] = rr[c] + tmp[c];
+            }
+        }
+    }
+}
+
+static inline void serce_ffn_gelu_gated_sdot(const linear_t *w1, const linear_t *w2, const float *x, const float *res,
+                                             const float *gamma, float norm_mean, const float *norm_g,
+                                             const float *norm_b, int T, float *y) {
+    const int in1 = w1->in, k4_1 = (in1 + 3) / 4, mid = w1->out, out1_pad = w1->out_pad;
+    const int k4_2 = (mid + 3) / 4, out2 = w2->out, out2_pad = w2->out_pad;
+    const int R_BLK = mid <= 128 ? 16 : (mid <= 256 ? 12 : 8);
+    const int mid_stride = (mid & 63) == 0 ? mid + 4 : mid;
+    float tile_mid[5152];
+    int8_t xq[8192];
+    float sx[16], bias_z[8] = {0}, gamma_z[8] = {0};
+
+    for (int t0 = 0; t0 < T; t0 += R_BLK) {
+        const int rows = T - t0 < R_BLK ? T - t0 : R_BLK;
+        if (norm_g)
+            serce_qx_norm_s8_neon(x + (size_t)t0 * in1, rows, in1, k4_1 * 4, norm_mean, norm_g, norm_b, xq, sx);
+        else
+            serce_qx_s8_neon(x + (size_t)t0 * in1, rows, in1, k4_1 * 4, xq, sx);
+        for (int o = 0; o < out1_pad; o += 8) {
+            const int cols = mid - o < 8 ? mid - o : 8;
+            const int8_t *wp_base = w1->qw + (size_t)o * k4_1 * 4;
+            float32x4_t b0v = vdupq_n_f32(0.0f), b1v = b0v;
+            if (w1->b) {
+                if (cols == 8) b0v = vld1q_f32(w1->b + o), b1v = vld1q_f32(w1->b + o + 4);
+                else { memcpy(bias_z, w1->b + o, sizeof(float) * (size_t)cols); b0v = vld1q_f32(bias_z); b1v = vld1q_f32(bias_z + 4); }
+            }
+            const float32x4_t sw0 = vld1q_f32(w1->sw + o), sw1 = vld1q_f32(w1->sw + o + 4);
+            int t = 0;
+            for (; t + 4 <= rows; t += 4) {
+                const int8_t *xr = xq + (size_t)t * k4_1 * 4, *wp = wp_base;
+                int32x4_t a00 = vdupq_n_s32(0), a01 = a00, a10 = a00, a11 = a00;
+                int32x4_t a20 = a00, a21 = a00, a30 = a00, a31 = a00;
+                for (int kg = 0; kg < k4_1; kg++, wp += 32) {
+                    const int8x16_t w0 = vld1q_s8(wp), w1v = vld1q_s8(wp + 16);
+                    int8x16_t xv;
+                    xv = vreinterpretq_s8_u32(vld1q_dup_u32((const uint32_t *)(xr + 0 * k4_1 * 4 + kg * 4)));
+                    a00 = vdotq_s32(a00, w0, xv); a01 = vdotq_s32(a01, w1v, xv);
+                    xv = vreinterpretq_s8_u32(vld1q_dup_u32((const uint32_t *)(xr + 1 * k4_1 * 4 + kg * 4)));
+                    a10 = vdotq_s32(a10, w0, xv); a11 = vdotq_s32(a11, w1v, xv);
+                    xv = vreinterpretq_s8_u32(vld1q_dup_u32((const uint32_t *)(xr + 2 * k4_1 * 4 + kg * 4)));
+                    a20 = vdotq_s32(a20, w0, xv); a21 = vdotq_s32(a21, w1v, xv);
+                    xv = vreinterpretq_s8_u32(vld1q_dup_u32((const uint32_t *)(xr + 3 * k4_1 * 4 + kg * 4)));
+                    a30 = vdotq_s32(a30, w0, xv); a31 = vdotq_s32(a31, w1v, xv);
+                }
+                const int32x4_t acc[4][2] = {{a00, a01}, {a10, a11}, {a20, a21}, {a30, a31}};
+                for (int r = 0; r < 4; r++) {
+                    const float32x4_t vsx = vdupq_n_f32(sx[t + r]);
+                    const float32x4_t v0 = vmlaq_f32(b0v, vcvtq_f32_s32(acc[r][0]), vmulq_f32(vsx, sw0));
+                    const float32x4_t v1 = vmlaq_f32(b1v, vcvtq_f32_s32(acc[r][1]), vmulq_f32(vsx, sw1));
+                    float *dst = tile_mid + (size_t)(t + r) * mid_stride + o;
+                    if (cols == 8) { vst1q_f32(dst, v0); vst1q_f32(dst + 4, v1); }
+                    else { float tmp[8]; vst1q_f32(tmp, v0); vst1q_f32(tmp + 4, v1); memcpy(dst, tmp, sizeof(float) * (size_t)cols); }
+                }
+            }
+            for (; t < rows; t++) {
+                const int8_t *xr = xq + (size_t)t * k4_1 * 4, *wp = wp_base;
+                int32x4_t a0 = vdupq_n_s32(0), a1 = a0;
+                for (int kg = 0; kg < k4_1; kg++, wp += 32) {
+                    const int8x16_t xv = vreinterpretq_s8_u32(vld1q_dup_u32((const uint32_t *)(xr + kg * 4)));
+                    a0 = vdotq_s32(a0, vld1q_s8(wp), xv); a1 = vdotq_s32(a1, vld1q_s8(wp + 16), xv);
+                }
+                const float32x4_t vsx = vdupq_n_f32(sx[t]);
+                const float32x4_t v0 = vmlaq_f32(b0v, vcvtq_f32_s32(a0), vmulq_f32(vsx, sw0));
+                const float32x4_t v1 = vmlaq_f32(b1v, vcvtq_f32_s32(a1), vmulq_f32(vsx, sw1));
+                float *dst = tile_mid + (size_t)t * mid_stride + o;
+                if (cols == 8) { vst1q_f32(dst, v0); vst1q_f32(dst + 4, v1); }
+                else { float tmp[8]; vst1q_f32(tmp, v0); vst1q_f32(tmp + 4, v1); memcpy(dst, tmp, sizeof(float) * (size_t)cols); }
+            }
+        }
+        serce_gelu_qx_s8_neon(tile_mid, mid_stride, rows, mid, k4_2 * 4, xq, sx);
+        const float *res_base = res + (size_t)t0 * out2;
+        float *y_base = y + (size_t)t0 * out2;
+        for (int o = 0; o < out2_pad; o += 8) {
+            const int cols = out2 - o < 8 ? out2 - o : 8;
+            const int8_t *wp_base = w2->qw + (size_t)o * k4_2 * 4;
+            float32x4_t b0v = vdupq_n_f32(0.0f), b1v = b0v, g0v = vdupq_n_f32(1.0f), g1v = g0v;
+            if (w2->b) {
+                if (cols == 8) b0v = vld1q_f32(w2->b + o), b1v = vld1q_f32(w2->b + o + 4);
+                else { memcpy(bias_z, w2->b + o, sizeof(float) * (size_t)cols); b0v = vld1q_f32(bias_z); b1v = vld1q_f32(bias_z + 4); }
+            }
+            if (gamma) {
+                if (cols == 8) g0v = vld1q_f32(gamma + o), g1v = vld1q_f32(gamma + o + 4);
+                else { memcpy(gamma_z, gamma + o, sizeof(float) * (size_t)cols); g0v = vld1q_f32(gamma_z); g1v = vld1q_f32(gamma_z + 4); }
+            }
+            const float32x4_t sw0 = vld1q_f32(w2->sw + o), sw1 = vld1q_f32(w2->sw + o + 4);
+            int32_t acc[4][8];
+            int t = 0;
+            for (; t + 4 <= rows; t += 4) {
+                const int8_t *xr = xq + (size_t)t * k4_2 * 4, *wp = wp_base;
+                int32x4_t a00 = vdupq_n_s32(0), a01 = a00, a10 = a00, a11 = a00;
+                int32x4_t a20 = a00, a21 = a00, a30 = a00, a31 = a00;
+                for (int kg = 0; kg < k4_2; kg++, wp += 32) {
+                    const int8x16_t w0 = vld1q_s8(wp), w1v = vld1q_s8(wp + 16);
+                    int8x16_t xv;
+                    xv = vreinterpretq_s8_u32(vld1q_dup_u32((const uint32_t *)(xr + 0 * k4_2 * 4 + kg * 4)));
+                    a00 = vdotq_s32(a00, w0, xv); a01 = vdotq_s32(a01, w1v, xv);
+                    xv = vreinterpretq_s8_u32(vld1q_dup_u32((const uint32_t *)(xr + 1 * k4_2 * 4 + kg * 4)));
+                    a10 = vdotq_s32(a10, w0, xv); a11 = vdotq_s32(a11, w1v, xv);
+                    xv = vreinterpretq_s8_u32(vld1q_dup_u32((const uint32_t *)(xr + 2 * k4_2 * 4 + kg * 4)));
+                    a20 = vdotq_s32(a20, w0, xv); a21 = vdotq_s32(a21, w1v, xv);
+                    xv = vreinterpretq_s8_u32(vld1q_dup_u32((const uint32_t *)(xr + 3 * k4_2 * 4 + kg * 4)));
+                    a30 = vdotq_s32(a30, w0, xv); a31 = vdotq_s32(a31, w1v, xv);
+                }
+                vst1q_s32(acc[0], a00); vst1q_s32(acc[0] + 4, a01);
+                vst1q_s32(acc[1], a10); vst1q_s32(acc[1] + 4, a11);
+                vst1q_s32(acc[2], a20); vst1q_s32(acc[2] + 4, a21);
+                vst1q_s32(acc[3], a30); vst1q_s32(acc[3] + 4, a31);
+                serce_store_gated_neon(y_base + (size_t)t * out2, res_base + (size_t)t * out2, out2, o, 4, cols, acc,
+                                       sx + t, sw0, sw1, b0v, b1v, g0v, g1v, gamma != NULL);
+            }
+            for (; t < rows; t++) {
+                const int8_t *xr = xq + (size_t)t * k4_2 * 4, *wp = wp_base;
+                int32x4_t a0 = vdupq_n_s32(0), a1 = a0;
+                for (int kg = 0; kg < k4_2; kg++, wp += 32) {
+                    const int8x16_t xv = vreinterpretq_s8_u32(vld1q_dup_u32((const uint32_t *)(xr + kg * 4)));
+                    a0 = vdotq_s32(a0, vld1q_s8(wp), xv); a1 = vdotq_s32(a1, vld1q_s8(wp + 16), xv);
+                }
+                vst1q_s32(acc[0], a0); vst1q_s32(acc[0] + 4, a1);
+                serce_store_gated_neon(y_base + (size_t)t * out2, res_base + (size_t)t * out2, out2, o, 1, cols, acc,
+                                       sx + t, sw0, sw1, b0v, b1v, g0v, g1v, gamma != NULL);
+            }
+        }
+    }
+}
+
 #elif defined(__aarch64__) || defined(SERCE_ARMV7_NEON)
+#if defined(SERCE_ARMV7_NEON)
+extern void serce_qgemm_s6_4x8_neon(const int8_t *x0, const int8_t *x1, const int8_t *x2, const int8_t *x3,
+                                    const int8_t *wp, int k8, int32_t acc[4][8]);
+extern void serce_qgemm_s8_4x8_neon(const int8_t *x0, const int8_t *x1, const int8_t *x2, const int8_t *x3,
+                                    const int8_t *wp, int k2, int32_t acc[4][8]);
+extern void serce_qgemm_s6_panel_neon(const int8_t *xq, int x_stride, const int8_t *wp, int k8,
+                                      const float *sx, const float *sw, const float *bias,
+                                      float *y, int y_stride_b, int groups);
+extern void serce_qgemm_s8_panel_neon(const int8_t *xq, int x_stride, const int8_t *wp, int k2,
+                                      const float *sx, const float *sw, const float *bias,
+                                      float *y, int y_stride_b, int groups);
+#endif
+static inline void serce_qx_norm_s8_neon(const float *x, int T, int in, float norm_mean, const float *norm_g,
+                                         const float *norm_b, int8_t *xq, float *sx) {
+    const float32x4_t vhalf = vdupq_n_f32(0.5f), vmhalf = vdupq_n_f32(-0.5f), vz = vdupq_n_f32(0.0f);
+    const float32x4_t vmean = vdupq_n_f32(norm_mean);
+    float tmp[512];
+    for (int t = 0; t < T; t++) {
+        const float *xr = x + (size_t)t * in;
+        int8_t *dst = xq + (size_t)t * in;
+        float32x4_t vm = vdupq_n_f32(1e-12f);
+        int i = 0;
+        for (; i + 4 <= in; i += 4) {
+            const float32x4_t v = vmlaq_f32(vld1q_f32(norm_b + i), vsubq_f32(vld1q_f32(xr + i), vmean),
+                                            vld1q_f32(norm_g + i));
+            vst1q_f32(tmp + i, v);
+            vm = vmaxq_f32(vm, vabsq_f32(v));
+        }
+        const float32x2_t m2 = vmax_f32(vget_low_f32(vm), vget_high_f32(vm));
+        float amax = vget_lane_f32(vpmax_f32(m2, m2), 0);
+        for (; i < in; i++) {
+            const float v = (xr[i] - norm_mean) * norm_g[i] + norm_b[i];
+            tmp[i] = v;
+            const float av = fabsf(v);
+            if (av > amax) amax = av;
+        }
+        sx[t] = amax / 127.0f;
+        const float inv = 127.0f / amax;
+        const float32x4_t vinv = vdupq_n_f32(inv);
+        i = 0;
+        for (; i + 8 <= in; i += 8) {
+            const float32x4_t f0 = vmulq_f32(vld1q_f32(tmp + i), vinv);
+            const float32x4_t f1 = vmulq_f32(vld1q_f32(tmp + i + 4), vinv);
+            const int32x4_t q0 = vcvtq_s32_f32(vaddq_f32(f0, vbslq_f32(vcltq_f32(f0, vz), vmhalf, vhalf)));
+            const int32x4_t q1 = vcvtq_s32_f32(vaddq_f32(f1, vbslq_f32(vcltq_f32(f1, vz), vmhalf, vhalf)));
+            vst1_s8(dst + i, vqmovn_s16(vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1))));
+        }
+        for (; i < in; i++) {
+            int q = (int)lrintf(tmp[i] * inv);
+            dst[i] = (int8_t)(q > 127 ? 127 : (q < -127 ? -127 : q));
+        }
+    }
+}
+
+static inline void serce_gelu_qx_s8_neon(const float *mid_buf, int mid_stride, int T, int mid, int8_t *xq, float *sx) {
+    const float C = 5.199999809f;
+    const float32x4_t vc = vdupq_n_f32(C), vz = vdupq_n_f32(0.0f);
+    const float32x4_t vhalf = vdupq_n_f32(0.5f), vmhalf = vdupq_n_f32(-0.5f);
+    const float32x4_t c5 = vdupq_n_f32(-1.926894765e-04f), c4 = vdupq_n_f32(1.953326166e-03f);
+    const float32x4_t c3 = vdupq_n_f32(-1.146942843e-03f), c2 = vdupq_n_f32(-3.167298064e-02f);
+    const float32x4_t c1 = vdupq_n_f32(-9.151717275e-02f), c0 = vdupq_n_f32(9.170081019e-01f);
+    float tmp[640];
+    for (int t = 0; t < T; t++) {
+        const float *xr = mid_buf + (size_t)t * mid_stride;
+        int8_t *dst = xq + (size_t)t * mid;
+        float32x4_t vm = vdupq_n_f32(1e-12f);
+        int i = 0;
+        for (; i + 8 <= mid; i += 8) {
+            const float32x4_t x0 = vld1q_f32(xr + i), x1 = vld1q_f32(xr + i + 4);
+            const float32x4_t t0 = vminq_f32(vabsq_f32(x0), vc), t1 = vminq_f32(vabsq_f32(x1), vc);
+            const float32x4_t r0 = vmaxq_f32(x0, vz), r1 = vmaxq_f32(x1, vz);
+            float32x4_t q0 = vmlaq_f32(c4, c5, t0), q1 = vmlaq_f32(c4, c5, t1);
+            q0 = vmlaq_f32(c3, q0, t0); q1 = vmlaq_f32(c3, q1, t1);
+            q0 = vmlaq_f32(c2, q0, t0); q1 = vmlaq_f32(c2, q1, t1);
+            q0 = vmlaq_f32(c1, q0, t0); q1 = vmlaq_f32(c1, q1, t1);
+            q0 = vmlaq_f32(c0, q0, t0); q1 = vmlaq_f32(c0, q1, t1);
+            q0 = vmulq_f32(q0, q0); q1 = vmulq_f32(q1, q1);
+            q0 = vmulq_f32(q0, q0); q1 = vmulq_f32(q1, q1);
+            q0 = vmulq_f32(q0, q0); q1 = vmulq_f32(q1, q1);
+            const float32x4_t g0 = vmlsq_f32(r0, q0, t0), g1 = vmlsq_f32(r1, q1, t1);
+            vst1q_f32(tmp + i, g0); vst1q_f32(tmp + i + 4, g1);
+            vm = vmaxq_f32(vm, vmaxq_f32(vabsq_f32(g0), vabsq_f32(g1)));
+        }
+        for (; i + 4 <= mid; i += 4) {
+            const float32x4_t x0 = vld1q_f32(xr + i);
+            const float32x4_t t0 = vminq_f32(vabsq_f32(x0), vc), r0 = vmaxq_f32(x0, vz);
+            float32x4_t q0 = vmlaq_f32(c4, c5, t0);
+            q0 = vmlaq_f32(c3, q0, t0); q0 = vmlaq_f32(c2, q0, t0);
+            q0 = vmlaq_f32(c1, q0, t0); q0 = vmlaq_f32(c0, q0, t0);
+            q0 = vmulq_f32(q0, q0); q0 = vmulq_f32(q0, q0); q0 = vmulq_f32(q0, q0);
+            const float32x4_t g0 = vmlsq_f32(r0, q0, t0);
+            vst1q_f32(tmp + i, g0);
+            vm = vmaxq_f32(vm, vabsq_f32(g0));
+        }
+        const float32x2_t m2 = vmax_f32(vget_low_f32(vm), vget_high_f32(vm));
+        float amax = vget_lane_f32(vpmax_f32(m2, m2), 0);
+        for (; i < mid; i++) {
+            const float xi = xr[i], a = fabsf(xi), tv = a < C ? a : C, rv = xi > 0.0f ? xi : 0.0f;
+            float q = -1.926894765e-04f * tv + 1.953326166e-03f;
+            q = q * tv + -1.146942843e-03f; q = q * tv + -3.167298064e-02f;
+            q = q * tv + -9.151717275e-02f; q = q * tv + 9.170081019e-01f;
+            q *= q; q *= q; q *= q;
+            const float g = rv - q * tv;
+            tmp[i] = g;
+            const float ag = fabsf(g);
+            if (ag > amax) amax = ag;
+        }
+        sx[t] = amax / 127.0f;
+        const float inv = 127.0f / amax;
+        const float32x4_t vinv = vdupq_n_f32(inv);
+        i = 0;
+        for (; i + 8 <= mid; i += 8) {
+            const float32x4_t f0 = vmulq_f32(vld1q_f32(tmp + i), vinv);
+            const float32x4_t f1 = vmulq_f32(vld1q_f32(tmp + i + 4), vinv);
+            const int32x4_t q0 = vcvtq_s32_f32(vaddq_f32(f0, vbslq_f32(vcltq_f32(f0, vz), vmhalf, vhalf)));
+            const int32x4_t q1 = vcvtq_s32_f32(vaddq_f32(f1, vbslq_f32(vcltq_f32(f1, vz), vmhalf, vhalf)));
+            vst1_s8(dst + i, vqmovn_s16(vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1))));
+        }
+        for (; i < mid; i++) {
+            int q = (int)lrintf(tmp[i] * inv);
+            dst[i] = (int8_t)(q > 127 ? 127 : (q < -127 ? -127 : q));
+        }
+    }
+}
+
+static inline void serce_store_gated_neon(float *y, const float *res, int out, int o, int rows, int cols,
+                                          const int32_t acc[4][8], const float *sx, float32x4_t sw0, float32x4_t sw1,
+                                          float32x4_t b0v, float32x4_t b1v, float32x4_t g0v, float32x4_t g1v, int has_g) {
+    for (int r = 0; r < rows; r++) {
+        const float32x4_t vsx = vdupq_n_f32(sx[r]);
+        float32x4_t v0 = vmlaq_f32(b0v, vcvtq_f32_s32(vld1q_s32(acc[r])), vmulq_f32(vsx, sw0));
+        float32x4_t v1 = vmlaq_f32(b1v, vcvtq_f32_s32(vld1q_s32(acc[r] + 4)), vmulq_f32(vsx, sw1));
+        const float *rr = res + (size_t)r * out + o;
+        float *yr = y + (size_t)r * out + o;
+        if (cols == 8) {
+            if (has_g) {
+                v0 = vmlaq_f32(vld1q_f32(rr), g0v, v0);
+                v1 = vmlaq_f32(vld1q_f32(rr + 4), g1v, v1);
+            } else {
+                v0 = vaddq_f32(vld1q_f32(rr), v0);
+                v1 = vaddq_f32(vld1q_f32(rr + 4), v1);
+            }
+            vst1q_f32(yr, v0);
+            vst1q_f32(yr + 4, v1);
+        } else {
+            float tmp[8], gv[8];
+            vst1q_f32(tmp, v0); vst1q_f32(tmp + 4, v1);
+            if (has_g) {
+                vst1q_f32(gv, g0v); vst1q_f32(gv + 4, g1v);
+                for (int c = 0; c < cols; c++) yr[c] = rr[c] + gv[c] * tmp[c];
+            } else {
+                for (int c = 0; c < cols; c++) yr[c] = rr[c] + tmp[c];
+            }
+        }
+    }
+}
+
+static inline void serce_qdot4x8_neon(const int8_t *x0, const int8_t *x1, const int8_t *x2, const int8_t *x3,
+                                      const int8_t *wp, int in, int is_s6, int32_t acc[4][8]) {
+#if defined(SERCE_ARMV7_NEON)
+    int i = 0;
+    if (is_s6) {
+        const int k8 = in >> 3;
+        serce_qgemm_s6_4x8_neon(x0, x1, x2, x3, wp, k8, acc);
+        i = k8 << 3;
+        wp += (size_t)i * 8;
+    } else {
+        const int k2 = in >> 1;
+        serce_qgemm_s8_4x8_neon(x0, x1, x2, x3, wp, k2, acc);
+        i = k2 << 1;
+        wp += (size_t)i * 8;
+    }
+    if (i < in) {
+        int32x4_t a00 = vld1q_s32(acc[0]), a01 = vld1q_s32(acc[0] + 4);
+        int32x4_t a10 = vld1q_s32(acc[1]), a11 = vld1q_s32(acc[1] + 4);
+        int32x4_t a20 = vld1q_s32(acc[2]), a21 = vld1q_s32(acc[2] + 4);
+        int32x4_t a30 = vld1q_s32(acc[3]), a31 = vld1q_s32(acc[3] + 4);
+        for (; i < in; i++, wp += 8) {
+            const int8x8_t w0 = vld1_s8(wp);
+            const int16x8_t p0 = vmull_s8(w0, vld1_dup_s8(x0 + i));
+            const int16x8_t p1 = vmull_s8(w0, vld1_dup_s8(x1 + i));
+            const int16x8_t p2 = vmull_s8(w0, vld1_dup_s8(x2 + i));
+            const int16x8_t p3 = vmull_s8(w0, vld1_dup_s8(x3 + i));
+            a00 = vaddw_s16(a00, vget_low_s16(p0)); a01 = vaddw_s16(a01, vget_high_s16(p0));
+            a10 = vaddw_s16(a10, vget_low_s16(p1)); a11 = vaddw_s16(a11, vget_high_s16(p1));
+            a20 = vaddw_s16(a20, vget_low_s16(p2)); a21 = vaddw_s16(a21, vget_high_s16(p2));
+            a30 = vaddw_s16(a30, vget_low_s16(p3)); a31 = vaddw_s16(a31, vget_high_s16(p3));
+        }
+        vst1q_s32(acc[0], a00); vst1q_s32(acc[0] + 4, a01);
+        vst1q_s32(acc[1], a10); vst1q_s32(acc[1] + 4, a11);
+        vst1q_s32(acc[2], a20); vst1q_s32(acc[2] + 4, a21);
+        vst1q_s32(acc[3], a30); vst1q_s32(acc[3] + 4, a31);
+    }
+#else
+    int32x4_t a00 = vdupq_n_s32(0), a01 = a00, a10 = a00, a11 = a00;
+    int32x4_t a20 = a00, a21 = a00, a30 = a00, a31 = a00;
+    int i = 0;
+    if (is_s6) {
+        for (; i + 8 <= in; i += 8) {
+            int16x8_t p0 = vdupq_n_s16(0), p1 = p0, p2 = p0, p3 = p0;
+            for (int u = 0; u < 8; u++, wp += 8) {
+                const int8x8_t w0 = vld1_s8(wp);
+                p0 = vmlal_s8(p0, w0, vld1_dup_s8(x0 + i + u));
+                p1 = vmlal_s8(p1, w0, vld1_dup_s8(x1 + i + u));
+                p2 = vmlal_s8(p2, w0, vld1_dup_s8(x2 + i + u));
+                p3 = vmlal_s8(p3, w0, vld1_dup_s8(x3 + i + u));
+            }
+            a00 = vaddw_s16(a00, vget_low_s16(p0)); a01 = vaddw_s16(a01, vget_high_s16(p0));
+            a10 = vaddw_s16(a10, vget_low_s16(p1)); a11 = vaddw_s16(a11, vget_high_s16(p1));
+            a20 = vaddw_s16(a20, vget_low_s16(p2)); a21 = vaddw_s16(a21, vget_high_s16(p2));
+            a30 = vaddw_s16(a30, vget_low_s16(p3)); a31 = vaddw_s16(a31, vget_high_s16(p3));
+        }
+    } else {
+        for (; i + 2 <= in; i += 2, wp += 16) {
+            const int8x8_t w0 = vld1_s8(wp), w1 = vld1_s8(wp + 8);
+            int16x8_t p0 = vmull_s8(w0, vld1_dup_s8(x0 + i));
+            int16x8_t p1 = vmull_s8(w0, vld1_dup_s8(x1 + i));
+            int16x8_t p2 = vmull_s8(w0, vld1_dup_s8(x2 + i));
+            int16x8_t p3 = vmull_s8(w0, vld1_dup_s8(x3 + i));
+            p0 = vmlal_s8(p0, w1, vld1_dup_s8(x0 + i + 1));
+            p1 = vmlal_s8(p1, w1, vld1_dup_s8(x1 + i + 1));
+            p2 = vmlal_s8(p2, w1, vld1_dup_s8(x2 + i + 1));
+            p3 = vmlal_s8(p3, w1, vld1_dup_s8(x3 + i + 1));
+            a00 = vaddw_s16(a00, vget_low_s16(p0)); a01 = vaddw_s16(a01, vget_high_s16(p0));
+            a10 = vaddw_s16(a10, vget_low_s16(p1)); a11 = vaddw_s16(a11, vget_high_s16(p1));
+            a20 = vaddw_s16(a20, vget_low_s16(p2)); a21 = vaddw_s16(a21, vget_high_s16(p2));
+            a30 = vaddw_s16(a30, vget_low_s16(p3)); a31 = vaddw_s16(a31, vget_high_s16(p3));
+        }
+    }
+    for (; i < in; i++, wp += 8) {
+        const int8x8_t w0 = vld1_s8(wp);
+        const int16x8_t p0 = vmull_s8(w0, vld1_dup_s8(x0 + i));
+        const int16x8_t p1 = vmull_s8(w0, vld1_dup_s8(x1 + i));
+        const int16x8_t p2 = vmull_s8(w0, vld1_dup_s8(x2 + i));
+        const int16x8_t p3 = vmull_s8(w0, vld1_dup_s8(x3 + i));
+        a00 = vaddw_s16(a00, vget_low_s16(p0)); a01 = vaddw_s16(a01, vget_high_s16(p0));
+        a10 = vaddw_s16(a10, vget_low_s16(p1)); a11 = vaddw_s16(a11, vget_high_s16(p1));
+        a20 = vaddw_s16(a20, vget_low_s16(p2)); a21 = vaddw_s16(a21, vget_high_s16(p2));
+        a30 = vaddw_s16(a30, vget_low_s16(p3)); a31 = vaddw_s16(a31, vget_high_s16(p3));
+    }
+    vst1q_s32(acc[0], a00); vst1q_s32(acc[0] + 4, a01);
+    vst1q_s32(acc[1], a10); vst1q_s32(acc[1] + 4, a11);
+    vst1q_s32(acc[2], a20); vst1q_s32(acc[2] + 4, a21);
+    vst1q_s32(acc[3], a30); vst1q_s32(acc[3] + 4, a31);
+#endif
+}
+
+static inline void serce_qdot1x8_neon(const int8_t *x0, const int8_t *wp, int in, int is_s6, int32_t acc[8]) {
+    int32x4_t a0 = vdupq_n_s32(0), a1 = a0;
+    int i = 0;
+    if (is_s6) {
+        for (; i + 8 <= in; i += 8) {
+            int16x8_t p0 = vdupq_n_s16(0);
+            for (int u = 0; u < 8; u++, wp += 8) p0 = vmlal_s8(p0, vld1_s8(wp), vld1_dup_s8(x0 + i + u));
+            a0 = vaddw_s16(a0, vget_low_s16(p0)); a1 = vaddw_s16(a1, vget_high_s16(p0));
+        }
+    } else {
+        for (; i + 2 <= in; i += 2, wp += 16) {
+            int16x8_t p0 = vmull_s8(vld1_s8(wp), vld1_dup_s8(x0 + i));
+            p0 = vmlal_s8(p0, vld1_s8(wp + 8), vld1_dup_s8(x0 + i + 1));
+            a0 = vaddw_s16(a0, vget_low_s16(p0)); a1 = vaddw_s16(a1, vget_high_s16(p0));
+        }
+    }
+    for (; i < in; i++, wp += 8) {
+        const int16x8_t p0 = vmull_s8(vld1_s8(wp), vld1_dup_s8(x0 + i));
+        a0 = vaddw_s16(a0, vget_low_s16(p0)); a1 = vaddw_s16(a1, vget_high_s16(p0));
+    }
+    vst1q_s32(acc, a0); vst1q_s32(acc + 4, a1);
+}
 static inline void serce_qx_s8_neon(const float *x, int T, int in, int8_t *xq, float *sx) {
     const float32x4_t vhalf = vdupq_n_f32(0.5f), vmhalf = vdupq_n_f32(-0.5f), vz = vdupq_n_f32(0.0f);
     for (int t = 0; t < T; t++) {
@@ -1356,9 +2906,9 @@ static inline void serce_linear_q_neon(const linear_t *l, const float *x, int T,
     const int in = l->in, out = l->out, out_pad = l->out_pad;
     const int is_s6 = l->qtype == SERCE_DT_S6_COL;
     const int add_no_bias = add_to_y && !bias;
-    const int M_BLK = in <= 256 ? 64 : (in <= 512 ? 32 : 16);
+    const int M_BLK = in <= 256 ? 32 : (in <= 512 ? 24 : 16);
     int8_t stack_xq[16384];
-    float sx[64];
+    float sx[32];
     const size_t need_xq = (size_t)M_BLK * (size_t)in;
     int8_t *xq = need_xq <= 16384 ? stack_xq : malloc(need_xq);
     if (!xq) return;
@@ -1381,62 +2931,28 @@ static inline void serce_linear_q_neon(const linear_t *l, const float *x, int T,
                 }
             }
             const float32x4_t sw0 = vld1q_f32(sw + o), sw1 = vld1q_f32(sw + o + 4);
+            int32_t acc[4][8];
             int t = 0;
+#if defined(SERCE_ARMV7_NEON)
+            const int groups = rows >> 2;
+            if (groups > 0 && cols == 8 && !add_no_bias && ((is_s6 && (in & 7) == 0) || (!is_s6 && (in & 1) == 0))) {
+                if (is_s6)
+                    serce_qgemm_s6_panel_neon(xq, in, wp_base, in >> 3, sx, sw + o, bias ? bias + o : NULL,
+                                              y_base + o, out * (int)sizeof(float), groups);
+                else
+                    serce_qgemm_s8_panel_neon(xq, in, wp_base, in >> 1, sx, sw + o, bias ? bias + o : NULL,
+                                              y_base + o, out * (int)sizeof(float), groups);
+                t = groups << 2;
+            } else
+#endif
             for (; t + 4 <= rows; t += 4) {
                 const int8_t *x0 = xq + (size_t)t * in, *x1 = x0 + in, *x2 = x1 + in, *x3 = x2 + in;
-                const int8_t *wp = wp_base;
-                int32x4_t a00 = vdupq_n_s32(0), a01 = a00, a10 = a00, a11 = a00;
-                int32x4_t a20 = a00, a21 = a00, a30 = a00, a31 = a00;
-                int i = 0;
-                if (is_s6) {
-                    for (; i + 8 <= in; i += 8) {
-                        int16x8_t p0 = vdupq_n_s16(0), p1 = p0, p2 = p0, p3 = p0;
-                        for (int u = 0; u < 8; u++, wp += 8) {
-                            const int8x8_t w0 = vld1_s8(wp);
-                            p0 = vmlal_s8(p0, w0, vld1_dup_s8(x0 + i + u));
-                            p1 = vmlal_s8(p1, w0, vld1_dup_s8(x1 + i + u));
-                            p2 = vmlal_s8(p2, w0, vld1_dup_s8(x2 + i + u));
-                            p3 = vmlal_s8(p3, w0, vld1_dup_s8(x3 + i + u));
-                        }
-                        a00 = vaddw_s16(a00, vget_low_s16(p0)); a01 = vaddw_s16(a01, vget_high_s16(p0));
-                        a10 = vaddw_s16(a10, vget_low_s16(p1)); a11 = vaddw_s16(a11, vget_high_s16(p1));
-                        a20 = vaddw_s16(a20, vget_low_s16(p2)); a21 = vaddw_s16(a21, vget_high_s16(p2));
-                        a30 = vaddw_s16(a30, vget_low_s16(p3)); a31 = vaddw_s16(a31, vget_high_s16(p3));
-                    }
-                } else {
-                    for (; i + 2 <= in; i += 2, wp += 16) {
-                        const int8x8_t w0 = vld1_s8(wp), w1 = vld1_s8(wp + 8);
-                        int16x8_t p0 = vmull_s8(w0, vld1_dup_s8(x0 + i));
-                        int16x8_t p1 = vmull_s8(w0, vld1_dup_s8(x1 + i));
-                        int16x8_t p2 = vmull_s8(w0, vld1_dup_s8(x2 + i));
-                        int16x8_t p3 = vmull_s8(w0, vld1_dup_s8(x3 + i));
-                        p0 = vmlal_s8(p0, w1, vld1_dup_s8(x0 + i + 1));
-                        p1 = vmlal_s8(p1, w1, vld1_dup_s8(x1 + i + 1));
-                        p2 = vmlal_s8(p2, w1, vld1_dup_s8(x2 + i + 1));
-                        p3 = vmlal_s8(p3, w1, vld1_dup_s8(x3 + i + 1));
-                        a00 = vaddw_s16(a00, vget_low_s16(p0)); a01 = vaddw_s16(a01, vget_high_s16(p0));
-                        a10 = vaddw_s16(a10, vget_low_s16(p1)); a11 = vaddw_s16(a11, vget_high_s16(p1));
-                        a20 = vaddw_s16(a20, vget_low_s16(p2)); a21 = vaddw_s16(a21, vget_high_s16(p2));
-                        a30 = vaddw_s16(a30, vget_low_s16(p3)); a31 = vaddw_s16(a31, vget_high_s16(p3));
-                    }
-                }
-                for (; i < in; i++, wp += 8) {
-                    const int8x8_t w0 = vld1_s8(wp);
-                    const int16x8_t p0 = vmull_s8(w0, vld1_dup_s8(x0 + i));
-                    const int16x8_t p1 = vmull_s8(w0, vld1_dup_s8(x1 + i));
-                    const int16x8_t p2 = vmull_s8(w0, vld1_dup_s8(x2 + i));
-                    const int16x8_t p3 = vmull_s8(w0, vld1_dup_s8(x3 + i));
-                    a00 = vaddw_s16(a00, vget_low_s16(p0)); a01 = vaddw_s16(a01, vget_high_s16(p0));
-                    a10 = vaddw_s16(a10, vget_low_s16(p1)); a11 = vaddw_s16(a11, vget_high_s16(p1));
-                    a20 = vaddw_s16(a20, vget_low_s16(p2)); a21 = vaddw_s16(a21, vget_high_s16(p2));
-                    a30 = vaddw_s16(a30, vget_low_s16(p3)); a31 = vaddw_s16(a31, vget_high_s16(p3));
-                }
-                const int32x4_t acc[4][2] = {{a00, a01}, {a10, a11}, {a20, a21}, {a30, a31}};
+                serce_qdot4x8_neon(x0, x1, x2, x3, wp_base, in, is_s6, acc);
                 float *yr = y_base + (size_t)t * out + o;
                 for (int r = 0; r < 4; r++) {
                     const float32x4_t vsx = vdupq_n_f32(sx[t + r]);
-                    float32x4_t v0 = vmlaq_f32(b0v, vcvtq_f32_s32(acc[r][0]), vmulq_f32(vsx, sw0));
-                    float32x4_t v1 = vmlaq_f32(b1v, vcvtq_f32_s32(acc[r][1]), vmulq_f32(vsx, sw1));
+                    float32x4_t v0 = vmlaq_f32(b0v, vcvtq_f32_s32(vld1q_s32(acc[r])), vmulq_f32(vsx, sw0));
+                    float32x4_t v1 = vmlaq_f32(b1v, vcvtq_f32_s32(vld1q_s32(acc[r] + 4)), vmulq_f32(vsx, sw1));
                     float *dst = yr + (size_t)r * out;
                     if (cols == 8) {
                         if (add_no_bias) v0 = vaddq_f32(v0, vld1q_f32(dst)), v1 = vaddq_f32(v1, vld1q_f32(dst + 4));
@@ -1448,31 +2964,32 @@ static inline void serce_linear_q_neon(const linear_t *l, const float *x, int T,
                     }
                 }
             }
+            if (rows - t >= 2) {
+                const int rem = rows - t;
+                const int8_t *x0 = xq + (size_t)t * in, *x1 = x0 + in, *x2 = rem > 2 ? x1 + in : x0;
+                serce_qdot4x8_neon(x0, x1, x2, x0, wp_base, in, is_s6, acc);
+                float *yr = y_base + (size_t)t * out + o;
+                for (int r = 0; r < rem; r++) {
+                    const float32x4_t vsx = vdupq_n_f32(sx[t + r]);
+                    float32x4_t v0 = vmlaq_f32(b0v, vcvtq_f32_s32(vld1q_s32(acc[r])), vmulq_f32(vsx, sw0));
+                    float32x4_t v1 = vmlaq_f32(b1v, vcvtq_f32_s32(vld1q_s32(acc[r] + 4)), vmulq_f32(vsx, sw1));
+                    float *dst = yr + (size_t)r * out;
+                    if (cols == 8) {
+                        if (add_no_bias) v0 = vaddq_f32(v0, vld1q_f32(dst)), v1 = vaddq_f32(v1, vld1q_f32(dst + 4));
+                        vst1q_f32(dst, v0); vst1q_f32(dst + 4, v1);
+                    } else {
+                        float tmp[8]; vst1q_f32(tmp, v0); vst1q_f32(tmp + 4, v1);
+                        if (add_no_bias) for (int c = 0; c < cols; c++) dst[c] += tmp[c];
+                        else memcpy(dst, tmp, sizeof(float) * (size_t)cols);
+                    }
+                }
+                t = rows;
+            }
             for (; t < rows; t++) {
-                const int8_t *x0 = xq + (size_t)t * in;
-                const int8_t *wp = wp_base;
-                int32x4_t a0 = vdupq_n_s32(0), a1 = a0;
-                int i = 0;
-                if (is_s6) {
-                    for (; i + 8 <= in; i += 8) {
-                        int16x8_t p0 = vdupq_n_s16(0);
-                        for (int u = 0; u < 8; u++, wp += 8) p0 = vmlal_s8(p0, vld1_s8(wp), vld1_dup_s8(x0 + i + u));
-                        a0 = vaddw_s16(a0, vget_low_s16(p0)); a1 = vaddw_s16(a1, vget_high_s16(p0));
-                    }
-                } else {
-                    for (; i + 2 <= in; i += 2, wp += 16) {
-                        int16x8_t p0 = vmull_s8(vld1_s8(wp), vld1_dup_s8(x0 + i));
-                        p0 = vmlal_s8(p0, vld1_s8(wp + 8), vld1_dup_s8(x0 + i + 1));
-                        a0 = vaddw_s16(a0, vget_low_s16(p0)); a1 = vaddw_s16(a1, vget_high_s16(p0));
-                    }
-                }
-                for (; i < in; i++, wp += 8) {
-                    const int16x8_t p0 = vmull_s8(vld1_s8(wp), vld1_dup_s8(x0 + i));
-                    a0 = vaddw_s16(a0, vget_low_s16(p0)); a1 = vaddw_s16(a1, vget_high_s16(p0));
-                }
+                serce_qdot1x8_neon(xq + (size_t)t * in, wp_base, in, is_s6, acc[0]);
                 const float32x4_t vsx = vdupq_n_f32(sx[t]);
-                float32x4_t v0 = vmlaq_f32(b0v, vcvtq_f32_s32(a0), vmulq_f32(vsx, sw0));
-                float32x4_t v1 = vmlaq_f32(b1v, vcvtq_f32_s32(a1), vmulq_f32(vsx, sw1));
+                float32x4_t v0 = vmlaq_f32(b0v, vcvtq_f32_s32(vld1q_s32(acc[0])), vmulq_f32(vsx, sw0));
+                float32x4_t v1 = vmlaq_f32(b1v, vcvtq_f32_s32(vld1q_s32(acc[0] + 4)), vmulq_f32(vsx, sw1));
                 float *dst = y_base + (size_t)t * out + o;
                 if (cols == 8) {
                     if (add_no_bias) v0 = vaddq_f32(v0, vld1q_f32(dst)), v1 = vaddq_f32(v1, vld1q_f32(dst + 4));
@@ -1488,14 +3005,301 @@ static inline void serce_linear_q_neon(const linear_t *l, const float *x, int T,
     if (xq != stack_xq) free(xq);
 }
 
+static inline void serce_ffn_gelu_gated_neon(const linear_t *w1, const linear_t *w2, const float *x, const float *res,
+                                             const float *gamma, float norm_mean, const float *norm_g,
+                                             const float *norm_b, int T, float *y) {
+    const int in1 = w1->in, mid = w1->out, out1_pad = w1->out_pad;
+    const int out2 = w2->out, out2_pad = w2->out_pad;
+    const int is_s6_1 = w1->qtype == SERCE_DT_S6_COL;
+    const int is_s6_2 = w2->qtype == SERCE_DT_S6_COL;
+    const int R_BLK = (mid <= 64 && in1 <= 256) ? 32 : ((mid <= 128 && in1 <= 256) ? 24 : (mid <= 256 ? 12 : 8));
+    const int mid_stride = (mid & 63) == 0 ? mid + 4 : mid;
+    float tile_mid[5152];
+    int8_t xq[8192];
+    float sx[32], bias_z[8] = {0}, gamma_z[8] = {0};
+
+    for (int t0 = 0; t0 < T; t0 += R_BLK) {
+        const int rows = T - t0 < R_BLK ? T - t0 : R_BLK;
+        if (norm_g)
+            serce_qx_norm_s8_neon(x + (size_t)t0 * in1, rows, in1, norm_mean, norm_g, norm_b, xq, sx);
+        else
+            serce_qx_s8_neon(x + (size_t)t0 * in1, rows, in1, xq, sx);
+        for (int o = 0; o < out1_pad; o += 8) {
+            const int cols = mid - o < 8 ? mid - o : 8;
+            const int8_t *wp_base = w1->qw + (size_t)o * in1;
+            float32x4_t b0v = vdupq_n_f32(0.0f), b1v = b0v;
+            if (w1->b) {
+                if (cols == 8) b0v = vld1q_f32(w1->b + o), b1v = vld1q_f32(w1->b + o + 4);
+                else { memcpy(bias_z, w1->b + o, sizeof(float) * (size_t)cols); b0v = vld1q_f32(bias_z); b1v = vld1q_f32(bias_z + 4); }
+            }
+            const float32x4_t sw0 = vld1q_f32(w1->sw + o), sw1 = vld1q_f32(w1->sw + o + 4);
+            int32_t acc[4][8];
+            int t = 0;
+#if defined(SERCE_ARMV7_NEON)
+            const int groups = rows >> 2;
+            if (groups > 0 && cols == 8 && ((is_s6_1 && (in1 & 7) == 0) || (!is_s6_1 && (in1 & 1) == 0))) {
+                if (is_s6_1)
+                    serce_qgemm_s6_panel_neon(xq, in1, wp_base, in1 >> 3, sx, w1->sw + o, w1->b ? w1->b + o : NULL,
+                                              tile_mid + o, mid_stride * (int)sizeof(float), groups);
+                else
+                    serce_qgemm_s8_panel_neon(xq, in1, wp_base, in1 >> 1, sx, w1->sw + o, w1->b ? w1->b + o : NULL,
+                                              tile_mid + o, mid_stride * (int)sizeof(float), groups);
+                t = groups << 2;
+            } else
+#endif
+            for (; t + 4 <= rows; t += 4) {
+                const int8_t *x0 = xq + (size_t)t * in1, *x1 = x0 + in1, *x2 = x1 + in1, *x3 = x2 + in1;
+                serce_qdot4x8_neon(x0, x1, x2, x3, wp_base, in1, is_s6_1, acc);
+                for (int r = 0; r < 4; r++) {
+                    const float32x4_t vsx = vdupq_n_f32(sx[t + r]);
+                    const float32x4_t v0 = vmlaq_f32(b0v, vcvtq_f32_s32(vld1q_s32(acc[r])), vmulq_f32(vsx, sw0));
+                    const float32x4_t v1 = vmlaq_f32(b1v, vcvtq_f32_s32(vld1q_s32(acc[r] + 4)), vmulq_f32(vsx, sw1));
+                    float *dst = tile_mid + (size_t)(t + r) * mid_stride + o;
+                    if (cols == 8) { vst1q_f32(dst, v0); vst1q_f32(dst + 4, v1); }
+                    else { float tmp[8]; vst1q_f32(tmp, v0); vst1q_f32(tmp + 4, v1); memcpy(dst, tmp, sizeof(float) * (size_t)cols); }
+                }
+            }
+            if (rows - t >= 2) {
+                const int rem = rows - t;
+                const int8_t *x0 = xq + (size_t)t * in1, *x1 = x0 + in1, *x2 = rem > 2 ? x1 + in1 : x0;
+                serce_qdot4x8_neon(x0, x1, x2, x0, wp_base, in1, is_s6_1, acc);
+                for (int r = 0; r < rem; r++) {
+                    const float32x4_t vsx = vdupq_n_f32(sx[t + r]);
+                    const float32x4_t v0 = vmlaq_f32(b0v, vcvtq_f32_s32(vld1q_s32(acc[r])), vmulq_f32(vsx, sw0));
+                    const float32x4_t v1 = vmlaq_f32(b1v, vcvtq_f32_s32(vld1q_s32(acc[r] + 4)), vmulq_f32(vsx, sw1));
+                    float *dst = tile_mid + (size_t)(t + r) * mid_stride + o;
+                    if (cols == 8) { vst1q_f32(dst, v0); vst1q_f32(dst + 4, v1); }
+                    else { float tmp[8]; vst1q_f32(tmp, v0); vst1q_f32(tmp + 4, v1); memcpy(dst, tmp, sizeof(float) * (size_t)cols); }
+                }
+                t = rows;
+            }
+            for (; t < rows; t++) {
+                serce_qdot1x8_neon(xq + (size_t)t * in1, wp_base, in1, is_s6_1, acc[0]);
+                const float32x4_t vsx = vdupq_n_f32(sx[t]);
+                const float32x4_t v0 = vmlaq_f32(b0v, vcvtq_f32_s32(vld1q_s32(acc[0])), vmulq_f32(vsx, sw0));
+                const float32x4_t v1 = vmlaq_f32(b1v, vcvtq_f32_s32(vld1q_s32(acc[0] + 4)), vmulq_f32(vsx, sw1));
+                float *dst = tile_mid + (size_t)t * mid_stride + o;
+                if (cols == 8) { vst1q_f32(dst, v0); vst1q_f32(dst + 4, v1); }
+                else { float tmp[8]; vst1q_f32(tmp, v0); vst1q_f32(tmp + 4, v1); memcpy(dst, tmp, sizeof(float) * (size_t)cols); }
+            }
+        }
+        serce_gelu_qx_s8_neon(tile_mid, mid_stride, rows, mid, xq, sx);
+        const float *res_base = res + (size_t)t0 * out2;
+        float *y_base = y + (size_t)t0 * out2;
+        for (int o = 0; o < out2_pad; o += 8) {
+            const int cols = out2 - o < 8 ? out2 - o : 8;
+            const int8_t *wp_base = w2->qw + (size_t)o * mid;
+            float32x4_t b0v = vdupq_n_f32(0.0f), b1v = b0v, g0v = vdupq_n_f32(1.0f), g1v = g0v;
+            if (w2->b) {
+                if (cols == 8) b0v = vld1q_f32(w2->b + o), b1v = vld1q_f32(w2->b + o + 4);
+                else { memcpy(bias_z, w2->b + o, sizeof(float) * (size_t)cols); b0v = vld1q_f32(bias_z); b1v = vld1q_f32(bias_z + 4); }
+            }
+            if (gamma) {
+                if (cols == 8) g0v = vld1q_f32(gamma + o), g1v = vld1q_f32(gamma + o + 4);
+                else { memcpy(gamma_z, gamma + o, sizeof(float) * (size_t)cols); g0v = vld1q_f32(gamma_z); g1v = vld1q_f32(gamma_z + 4); }
+            }
+            const float32x4_t sw0 = vld1q_f32(w2->sw + o), sw1 = vld1q_f32(w2->sw + o + 4);
+            int32_t acc[4][8];
+            int t = 0;
+            for (; t + 4 <= rows; t += 4) {
+                const int8_t *x0 = xq + (size_t)t * mid, *x1 = x0 + mid, *x2 = x1 + mid, *x3 = x2 + mid;
+                serce_qdot4x8_neon(x0, x1, x2, x3, wp_base, mid, is_s6_2, acc);
+                serce_store_gated_neon(y_base + (size_t)t * out2, res_base + (size_t)t * out2, out2, o, 4, cols, acc,
+                                       sx + t, sw0, sw1, b0v, b1v, g0v, g1v, gamma != NULL);
+            }
+            if (rows - t >= 2) {
+                const int rem = rows - t;
+                const int8_t *x0 = xq + (size_t)t * mid, *x1 = x0 + mid, *x2 = rem > 2 ? x1 + mid : x0;
+                serce_qdot4x8_neon(x0, x1, x2, x0, wp_base, mid, is_s6_2, acc);
+                serce_store_gated_neon(y_base + (size_t)t * out2, res_base + (size_t)t * out2, out2, o, rem, cols, acc,
+                                       sx + t, sw0, sw1, b0v, b1v, g0v, g1v, gamma != NULL);
+                t = rows;
+            }
+            for (; t < rows; t++) {
+                serce_qdot1x8_neon(xq + (size_t)t * mid, wp_base, mid, is_s6_2, acc[0]);
+                serce_store_gated_neon(y_base + (size_t)t * out2, res_base + (size_t)t * out2, out2, o, 1, cols, acc,
+                                       sx + t, sw0, sw1, b0v, b1v, g0v, g1v, gamma != NULL);
+            }
+        }
+    }
+}
+
 #elif SERCE_ARMV6_SMLAD
 static inline uint32_t serce_pack_s16x2(int q0, int q1) {
-    return (uint32_t)(uint16_t)(int16_t)q0 | ((uint32_t)(uint16_t)(int16_t)q1 << 16);
+    uint32_t out;
+    __asm__("pkhbt %0, %1, %2, lsl #16" : "=r"(out) : "r"(q0), "r"(q1));
+    return out;
 }
 
 static inline int serce_qround_s8(float v) {
+#if defined(__ARM_FP)
+    int q;
+    __asm__(
+        "vcvtr.s32.f32 %[v], %[v]\n\t"
+        "vmov %[q], %[v]\n\t"
+        "ssat %[q], #8, %[q]\n\t"
+        : [q] "=r"(q), [v] "+t"(v)
+    );
+    return q;
+#else
     int q = (int)(v + (v >= 0.0f ? 0.5f : -0.5f));
     return q > 127 ? 127 : (q < -127 ? -127 : q);
+#endif
+}
+
+static inline void serce_pack_x_3x2_armv6(const float *x, int T, int in, float norm_mean, const float *norm_g,
+                                          const float *norm_b, float *row_buf, uint32_t *xp, float *sx, float *invs) {
+    const int k2 = (in + 1) / 2;
+    const int groups = (T + 2) / 3;
+    for (int g = 0; g < groups; g++) {
+        const int r0 = g * 3;
+        const float *rp[3];
+        for (int r = 0; r < 3; r++) {
+            if (r0 + r >= T) { rp[r] = NULL; continue; }
+            const float *xr = x + (size_t)(r0 + r) * in;
+            float amax = 1e-12f;
+            if (norm_g) {
+                float *rb = row_buf + (size_t)r * (size_t)in;
+                for (int i = 0; i < in; i++) {
+                    const float v = (xr[i] - norm_mean) * norm_g[i] + norm_b[i];
+                    rb[i] = v;
+                    const float av = fabsf(v);
+                    if (av > amax) amax = av;
+                }
+                rp[r] = rb;
+            } else {
+                float m0 = 1e-12f, m1 = 1e-12f, m2 = 1e-12f, m3 = 1e-12f;
+                int i = 0;
+                for (; i + 4 <= in; i += 4) {
+                    const float a0 = fabsf(xr[i]), a1 = fabsf(xr[i + 1]);
+                    const float a2 = fabsf(xr[i + 2]), a3 = fabsf(xr[i + 3]);
+                    if (a0 > m0) m0 = a0;
+                    if (a1 > m1) m1 = a1;
+                    if (a2 > m2) m2 = a2;
+                    if (a3 > m3) m3 = a3;
+                }
+                amax = (m0 > m1 ? m0 : m1);
+                const float m23 = (m2 > m3 ? m2 : m3);
+                if (m23 > amax) amax = m23;
+                for (; i < in; i++) {
+                    const float av = fabsf(xr[i]);
+                    if (av > amax) amax = av;
+                }
+                rp[r] = xr;
+            }
+            sx[r0 + r] = amax * (1.0f / 127.0f);
+            invs[r0 + r] = 127.0f / amax;
+        }
+        const float inv0 = invs[r0];
+        const float inv1 = (r0 + 1 < T) ? invs[r0 + 1] : 0.0f;
+        const float inv2 = (r0 + 2 < T) ? invs[r0 + 2] : 0.0f;
+        uint32_t *xg = xp + (size_t)g * (size_t)k2 * 3;
+        for (int k = 0; k < k2; k++) {
+            const int j0 = k * 2, j1 = j0 + 1;
+            int q0 = serce_qround_s8(rp[0][j0] * inv0);
+            int q1 = (j1 < in) ? serce_qround_s8(rp[0][j1] * inv0) : 0;
+            xg[k * 3 + 0] = serce_pack_s16x2(q0, q1);
+            if (rp[1]) {
+                q0 = serce_qround_s8(rp[1][j0] * inv1);
+                q1 = (j1 < in) ? serce_qround_s8(rp[1][j1] * inv1) : 0;
+                xg[k * 3 + 1] = serce_pack_s16x2(q0, q1);
+            } else xg[k * 3 + 1] = 0;
+            if (rp[2]) {
+                q0 = serce_qround_s8(rp[2][j0] * inv2);
+                q1 = (j1 < in) ? serce_qround_s8(rp[2][j1] * inv2) : 0;
+                xg[k * 3 + 2] = serce_pack_s16x2(q0, q1);
+            } else xg[k * 3 + 2] = 0;
+        }
+    }
+}
+
+#if defined(__ARM_FP)
+extern void serce_gelu_vfpvec(float *x, size_t n);
+extern int serce_vfp_vec;
+#endif
+
+static inline void serce_gelu_in_place_armv6(float *x, size_t n) {
+    size_t i = 0;
+#if defined(__ARM_FP)
+    if (serce_vfp_vec && n >= 8) {
+        serce_gelu_vfpvec(x, n);
+        i = n & ~(size_t)7;
+    }
+#endif
+    const float C = 5.199999809e+00f;
+    for (; i < n; i++) {
+        const float xi = x[i], a = fabsf(xi);
+        const float t2 = (a + C) - fabsf(a - C);
+        const float relu = 0.5f * (xi + a);
+        float q = 1.119504959e-04f + t2 * -5.521781986e-06f;
+        q = q * t2 + -1.314688998e-04f;
+        q = q * t2 + -7.261062972e-03f;
+        q = q * t2 + -4.196080938e-02f;
+        q = q * t2 + 8.409001231e-01f;
+        q *= q; q *= q; q *= q;
+        x[i] = relu - q * t2;
+    }
+}
+
+static inline void serce_ffn_gelu_gated_armv6(const linear_t *w1, const linear_t *w2, const float *x, const float *res,
+                                              const float *gamma, float norm_mean, const float *norm_g,
+                                              const float *norm_b, int T, float *y) {
+    const int in1 = w1->in, k2_1 = (in1 + 1) / 2, mid = w1->out, out1_pad = w1->out_pad;
+    const int k2_2 = (mid + 1) / 2, out2 = w2->out, out2_pad = w2->out_pad;
+    const int R_BLK = (mid <= 64 && in1 <= 256) ? 15 : (mid <= 256 ? 9 : 6);
+    float tile_mid[3840]; /* max 6*640=3840; active working set <= 4.6 KB for mid<=128 */
+    float row_buf_sm[3 * 128];
+    float *row_buf = (!norm_g) ? NULL : (in1 <= 128 ? row_buf_sm : malloc(sizeof(float) * 3u * (size_t)in1));
+    if (norm_g && !row_buf) return;
+    uint32_t xp[2304];
+    int32_t acc2[15 * 2];
+    float sx[15], invs[15];
+
+    for (int t0 = 0; t0 < T; t0 += R_BLK) {
+        const int rows = T - t0 < R_BLK ? T - t0 : R_BLK;
+        const int groups = (rows + 2) / 3;
+        serce_pack_x_3x2_armv6(x + (size_t)t0 * in1, rows, in1, norm_mean, norm_g, norm_b, row_buf, xp, sx, invs);
+        for (int o = 0; o < out1_pad; o += 2) {
+            const uint32_t *wp = (const uint32_t *)(w1->qw + (size_t)(o / 2) * (size_t)k2_1 * 4);
+            serce_qgemm_3x2_smlad(xp, wp, k2_1, acc2, 8, groups);
+            const float sw0 = w1->sw[o];
+            const int has_o1 = o + 1 < mid;
+            const float sw1 = has_o1 ? w1->sw[o + 1] : 0.0f;
+            const float b0 = w1->b ? w1->b[o] : 0.0f;
+            const float b1 = (w1->b && has_o1) ? w1->b[o + 1] : 0.0f;
+            for (int r = 0; r < rows; r++) {
+                const float s_row = sx[r];
+                float *mr = tile_mid + (size_t)r * mid + o;
+                mr[0] = b0 + (float)acc2[r * 2 + 0] * (s_row * sw0);
+                if (has_o1) mr[1] = b1 + (float)acc2[r * 2 + 1] * (s_row * sw1);
+            }
+        }
+        serce_gelu_in_place_armv6(tile_mid, (size_t)rows * (size_t)mid);
+        serce_pack_x_3x2_armv6(tile_mid, rows, mid, 0.0f, NULL, NULL, NULL, xp, sx, invs);
+        for (int o = 0; o < out2_pad; o += 2) {
+            const uint32_t *wp = (const uint32_t *)(w2->qw + (size_t)(o / 2) * (size_t)k2_2 * 4);
+            serce_qgemm_3x2_smlad(xp, wp, k2_2, acc2, 8, groups);
+            const float sw0 = w2->sw[o];
+            const int has_o1 = o + 1 < out2;
+            const float sw1 = has_o1 ? w2->sw[o + 1] : 0.0f;
+            const float b0 = w2->b ? w2->b[o] : 0.0f;
+            const float b1 = (w2->b && has_o1) ? w2->b[o + 1] : 0.0f;
+            const float g0 = gamma ? gamma[o] : 1.0f;
+            const float g1 = (gamma && has_o1) ? gamma[o + 1] : 1.0f;
+            for (int r = 0; r < rows; r++) {
+                const float s_row = sx[r];
+                const float *rr = res + (size_t)(t0 + r) * out2 + o;
+                float *yr = y + (size_t)(t0 + r) * out2 + o;
+                const float v0 = b0 + (float)acc2[r * 2 + 0] * (s_row * sw0);
+                yr[0] = rr[0] + g0 * v0;
+                if (has_o1) {
+                    const float v1 = b1 + (float)acc2[r * 2 + 1] * (s_row * sw1);
+                    yr[1] = rr[1] + g1 * v1;
+                }
+            }
+        }
+    }
+    if (row_buf && row_buf != row_buf_sm) free(row_buf);
 }
 
 static inline void serce_linear_q_armv6(const linear_t *l, const float *x, int T, float *y, const float *bias, int add_to_y) {
@@ -1559,9 +3363,10 @@ static inline void serce_linear_q_armv6(const linear_t *l, const float *x, int T
         return;
     }
 
-    enum { M_BLK = 24, K_BLK = 192 }; /* xp=9.0 KB, acc2=192 B, wp<=384 B -> fits Pi 1 16 KB L1D */
-    uint32_t xp[(M_BLK / 3) * (K_BLK / 2) * 3];
-    int32_t acc2[M_BLK * 2];
+    const int M_BLK = in <= 192 ? 24 : 12; /* xp<=9.0 KB inside Pi 1 16 KB L1D; halves weight streaming for in<=192 */
+    enum { K_BLK = 256 };
+    uint32_t xp[2304];
+    int32_t acc2[24 * 2];
     for (int t0 = 0; t0 < T; t0 += M_BLK) {
         const int rows = T - t0 < M_BLK ? T - t0 : M_BLK;
         const int groups = (rows + 2) / 3;

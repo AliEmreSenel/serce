@@ -28,6 +28,9 @@ typedef struct {
 void mel_flow_load(loader_t *L, mel_flow_t *g);
 /* Averaged latents and decoder input (F x LAT each), speaker vector, reference tokens -> log mels (F x MEL). rng NULL
  * starts from zeros instead of noise. 0 on success. */
+size_t mel_flow_arena_bytes(int F, int n_ref);
+int mel_flow_sample_arena(const mel_flow_t *g, const float *lat, const float *dec, const float *bn, const float *ref, int n_ref,
+                          int F, uint64_t *rng, float *mel, serce_arena_t *a);
 int mel_flow_sample(const mel_flow_t *g, const float *lat, const float *dec, const float *bn, const float *ref, int n_ref, int F,
                     uint64_t *rng, float *mel);
 
@@ -72,6 +75,9 @@ int refiner_plan(refiner_t *r); /* not thread-safe, so at load time; 0 on succes
 void refiner_free(refiner_t *r);
 /* Vocoder trunk features (F x REF_FEAT), its head output (F x (REF_ENV + 2 + REF_APER)) and its pulse train (as from
  * harmonic_source, n_fft src_fft) -> (F - 1) * SERCE_HOP samples. rng NULL: no noise. 0 on success. */
+size_t refiner_arena_bytes(int F);
+int refiner_run_arena(const refiner_t *r, const float *feat, const float *o, const float *src, int src_fft, int F, uint64_t *rng,
+                      float *wav, serce_arena_t *a);
 int refiner_run(const refiner_t *r, const float *feat, const float *o, const float *src, int src_fft, int F, uint64_t *rng, float *wav);
 
 #define WH_MEL_DIM 64
@@ -103,6 +109,8 @@ void wavehax_load(loader_t *L, wavehax_t *w);
 int wavehax_plan(wavehax_t *w); /* not thread-safe, so at load time; 0 on success */
 void wavehax_free(wavehax_t *w);
 /* Log mels (F x MEL) -> (F - 1) * SERCE_HOP samples. rng NULL: no noise. 0 on success. */
+size_t wavehax_arena_bytes(int F);
+int wavehax_run_arena(const wavehax_t *w, const float *mel, int F, uint64_t *rng, float *wav, serce_arena_t *a);
 int wavehax_run(const wavehax_t *w, const float *mel, int F, uint64_t *rng, float *wav);
 
 #endif

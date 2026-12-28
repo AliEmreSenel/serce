@@ -390,12 +390,13 @@ __attribute__((noinline)) void serce_attn_av_vfpvec(const float *p, const float 
 }
 
 /* ARM1176JZF-S VFPv2 short-vector (LEN=4, STRIDE=1) 2-pixel sliding-window 7x7 depthwise strip kernel, 4 channels.
- * w_s0 points to (s0, j=0) of (49, 4) packed weights. Caller must have RunFast active. */
-__attribute__((noinline)) void serce_dw7_strip2_vfpvec(const float *w_s0, const float *x_base, int s_cnt, int pair_cnt,
-                                                       int ch_bytes, int row_bytes, float *d_base) {
+ * Zero-copy: reads frame pointers from x_rows[0..s_cnt-1] at offset x_off_bytes. Caller must have RunFast active. */
+__attribute__((noinline)) void serce_dw7_strip2_vfpvec(const float *w_s0, const float *const *x_rows, int x_off_bytes,
+                                                       int s_cnt, int pair_cnt, int ch_bytes, float *d_base) {
     if (s_cnt <= 0 || pair_cnt <= 0) return;
     uint32_t saved = 0;
-    const float *row_x, *xp, *wp;
+    const float *const *row_x;
+    const float *xp, *wp;
     int s;
     __asm__ __volatile__(
         "mov        %[s], #0\n\t"
@@ -407,14 +408,13 @@ __attribute__((noinline)) void serce_dw7_strip2_vfpvec(const float *w_s0, const 
         "vmsr       fpscr, %[s]\n\t"
         "0:\n\t"
         "vmov.f32   s16, s0\n\t"
-        "mov        %[row_x], %[x_base]\n\t"
+        "ldr        %[row_x], %[x_rows]\n\t"
         "vmov.f32   s20, s0\n\t"
         "ldr        %[wp], %[w_s0]\n\t"
         "ldr        %[s], %[s_cnt]\n\t"
         "1:\n\t"
-        "mov        %[xp], %[row_x]\n\t"
-        "add        %[row_x], %[row_x], %[row_bytes]\n\t"
-        "pld        [%[row_x]]\n\t"
+        "ldr        %[xp], [%[row_x]], #4\n\t"
+        "add        %[xp], %[xp], %[x_off]\n\t"
         "vldmia.32  %[xp], {s24-s27}\n\t"
         "add        %[xp], %[xp], %[ch_b]\n\t"
         "vldmia.32  %[wp]!, {s8-s11}\n\t"
@@ -466,15 +466,15 @@ __attribute__((noinline)) void serce_dw7_strip2_vfpvec(const float *w_s0, const 
         "add        %[d_base], %[d_base], %[ch_b]\n\t"
         "vstmia.32  %[d_base], {s20-s23}\n\t"
         "add        %[d_base], %[d_base], %[ch_b]\n\t"
-        "add        %[x_base], %[x_base], %[ch_b], lsl #1\n\t"
+        "add        %[x_off], %[x_off], %[ch_b], lsl #1\n\t"
         "subs       %[pair_cnt], %[pair_cnt], #1\n\t"
         "bne        0b\n\t"
         "ldr        %[s], %[saved]\n\t"
         "vmsr       fpscr, %[s]\n\t"
-        : [x_base] "+r"(x_base), [pair_cnt] "+r"(pair_cnt), [d_base] "+r"(d_base),
+        : [x_off] "+r"(x_off_bytes), [pair_cnt] "+r"(pair_cnt), [d_base] "+r"(d_base),
           [row_x] "=&r"(row_x), [xp] "=&r"(xp), [wp] "=&r"(wp), [s] "=&r"(s),
           [saved] "+m"(saved)
-        : [w_s0] "m"(w_s0), [s_cnt] "m"(s_cnt), [ch_b] "r"(ch_bytes), [row_bytes] "r"(row_bytes)
+        : [w_s0] "m"(w_s0), [x_rows] "m"(x_rows), [s_cnt] "m"(s_cnt), [ch_b] "r"(ch_bytes)
         : "cc", "memory",
           "d0", "d4", "d5", "d6", "d7", "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15"
     );
@@ -719,7 +719,7 @@ __asm__(
 #endif
 
 #if SERCE_ARMV6_SMLAD
-/* ARMv6 SMLAD 3x2 integer GEMM inner kernel: 12 insns / 12 MACs, 0 stack spills.
+/* ARMv6 SMLAD 3x2 integer GEMM inner kernel, 4x unrolled (42 insns / 48 MACs, 0 stack spills).
  * r0=xp (groups*k2*3 u32 packed s16x2), r1=wp (k2 u32 {w_c0_k0,w_c1_k0,w_c0_k1,w_c1_k1}),
  * r2=k2, r3=out (int32*), [sp+0]=out_stride_bytes, [sp+4]=groups. */
 __asm__(
@@ -733,7 +733,7 @@ __asm__(
     "push {r4-r11, lr}\n\t"
     "ldr r12, [sp, #40]\n\t"
     "cmp r12, #0\n\t"
-    "ble 2f\n\t"
+    "ble 5f\n\t"
     "ldr r14, [sp, #36]\n\t"
     "sub sp, sp, #20\n\t"
     "str r1, [sp, #0]\n\t"
@@ -750,7 +750,39 @@ __asm__(
     "mov r7, #0\n\t"
     "mov r8, #0\n\t"
     "mov r9, #0\n\t"
+    "lsrs r2, r2, #2\n\t"
+    "beq 2f\n\t"
     "1:\n\t"
+    "ldr r3, [r1], #4\n\t"
+    "ldmia r0!, {r10, r11, r12}\n\t"
+    "sxtb16 lr, r3\n\t"
+    "sxtb16 r3, r3, ror #8\n\t"
+    "smlad r4, r10, lr, r4\n\t"
+    "smlad r6, r11, lr, r6\n\t"
+    "smlad r8, r12, lr, r8\n\t"
+    "smlad r5, r10, r3, r5\n\t"
+    "smlad r7, r11, r3, r7\n\t"
+    "smlad r9, r12, r3, r9\n\t"
+    "ldr r3, [r1], #4\n\t"
+    "ldmia r0!, {r10, r11, r12}\n\t"
+    "sxtb16 lr, r3\n\t"
+    "sxtb16 r3, r3, ror #8\n\t"
+    "smlad r4, r10, lr, r4\n\t"
+    "smlad r6, r11, lr, r6\n\t"
+    "smlad r8, r12, lr, r8\n\t"
+    "smlad r5, r10, r3, r5\n\t"
+    "smlad r7, r11, r3, r7\n\t"
+    "smlad r9, r12, r3, r9\n\t"
+    "ldr r3, [r1], #4\n\t"
+    "ldmia r0!, {r10, r11, r12}\n\t"
+    "sxtb16 lr, r3\n\t"
+    "sxtb16 r3, r3, ror #8\n\t"
+    "smlad r4, r10, lr, r4\n\t"
+    "smlad r6, r11, lr, r6\n\t"
+    "smlad r8, r12, lr, r8\n\t"
+    "smlad r5, r10, r3, r5\n\t"
+    "smlad r7, r11, r3, r7\n\t"
+    "smlad r9, r12, r3, r9\n\t"
     "ldr r3, [r1], #4\n\t"
     "ldmia r0!, {r10, r11, r12}\n\t"
     "sxtb16 lr, r3\n\t"
@@ -763,6 +795,24 @@ __asm__(
     "smlad r9, r12, r3, r9\n\t"
     "subs r2, r2, #1\n\t"
     "bne 1b\n\t"
+    "2:\n\t"
+    "ldr r2, [sp, #4]\n\t"
+    "ands r2, r2, #3\n\t"
+    "beq 4f\n\t"
+    "3:\n\t"
+    "ldr r3, [r1], #4\n\t"
+    "ldmia r0!, {r10, r11, r12}\n\t"
+    "sxtb16 lr, r3\n\t"
+    "sxtb16 r3, r3, ror #8\n\t"
+    "smlad r4, r10, lr, r4\n\t"
+    "smlad r6, r11, lr, r6\n\t"
+    "smlad r8, r12, lr, r8\n\t"
+    "smlad r5, r10, r3, r5\n\t"
+    "smlad r7, r11, r3, r7\n\t"
+    "smlad r9, r12, r3, r9\n\t"
+    "subs r2, r2, #1\n\t"
+    "bne 3b\n\t"
+    "4:\n\t"
     "ldr r3, [sp, #8]\n\t"
     "ldr r14, [sp, #12]\n\t"
     "stmia r3, {r4, r5}\n\t"
@@ -777,7 +827,7 @@ __asm__(
     "str r12, [sp, #16]\n\t"
     "bne 0b\n\t"
     "add sp, sp, #20\n\t"
-    "2:\n\t"
+    "5:\n\t"
     "pop {r4-r11, pc}\n\t"
     ".size serce_qgemm_3x2_smlad, .-serce_qgemm_3x2_smlad\n\t"
 );
@@ -866,6 +916,579 @@ __attribute__((noinline)) void serce_fma_vfpvec(float *dst, const float *a, cons
     );
 }
 #endif
+#endif
+
+#if defined(SERCE_ARMV7_NEON)
+/* ARMv7 NEON zero-spill 4x8 quantized GEMM microkernels (0.30 insns/MAC for S6, 0.39 for S8).
+ * Works in ARM mode (callable from Thumb-2 via blx).
+ * Args: r0=x0, r1=x1, r2=x2, r3=x3, [sp+0]=wp, [sp+4]=k8/k2, [sp+8]=acc (int32[4][8]). */
+__asm__(
+    ".text\n\t"
+    ".syntax unified\n\t"
+    ".arm\n\t"
+    ".align 2\n\t"
+    ".global serce_qgemm_s6_4x8_neon\n\t"
+    ".type serce_qgemm_s6_4x8_neon, %function\n\t"
+    "serce_qgemm_s6_4x8_neon:\n\t"
+    "push {r4, r5, r6, lr}\n\t"
+    "vpush {d8-d15}\n\t"
+    "ldr r4, [sp, #80]\n\t"
+    "ldr r5, [sp, #84]\n\t"
+    "ldr r6, [sp, #88]\n\t"
+    "vmov.i32 q0, #0\n\t"
+    "vmov.i32 q1, #0\n\t"
+    "vmov.i32 q2, #0\n\t"
+    "vmov.i32 q3, #0\n\t"
+    "vmov.i32 q4, #0\n\t"
+    "vmov.i32 q5, #0\n\t"
+    "vmov.i32 q6, #0\n\t"
+    "vmov.i32 q7, #0\n\t"
+    "cmp r5, #0\n\t"
+    "ble 2f\n\t"
+    "1:\n\t"
+    "vld1.8 {d24-d27}, [r4]!\n\t"
+    "vld1.8 {d28[]}, [r0]!\n\t"
+    "vld1.8 {d29[]}, [r1]!\n\t"
+    "vld1.8 {d30[]}, [r2]!\n\t"
+    "vld1.8 {d31[]}, [r3]!\n\t"
+    "vmull.s8 q8,  d24, d28\n\t"
+    "vmull.s8 q9,  d24, d29\n\t"
+    "vmull.s8 q10, d24, d30\n\t"
+    "vmull.s8 q11, d24, d31\n\t"
+    "vld1.8 {d28[]}, [r0]!\n\t"
+    "vld1.8 {d29[]}, [r1]!\n\t"
+    "vld1.8 {d30[]}, [r2]!\n\t"
+    "vld1.8 {d31[]}, [r3]!\n\t"
+    "vmlal.s8 q8,  d25, d28\n\t"
+    "vmlal.s8 q9,  d25, d29\n\t"
+    "vmlal.s8 q10, d25, d30\n\t"
+    "vmlal.s8 q11, d25, d31\n\t"
+    "vld1.8 {d28[]}, [r0]!\n\t"
+    "vld1.8 {d29[]}, [r1]!\n\t"
+    "vld1.8 {d30[]}, [r2]!\n\t"
+    "vld1.8 {d31[]}, [r3]!\n\t"
+    "vmlal.s8 q8,  d26, d28\n\t"
+    "vmlal.s8 q9,  d26, d29\n\t"
+    "vmlal.s8 q10, d26, d30\n\t"
+    "vmlal.s8 q11, d26, d31\n\t"
+    "vld1.8 {d28[]}, [r0]!\n\t"
+    "vld1.8 {d29[]}, [r1]!\n\t"
+    "vld1.8 {d30[]}, [r2]!\n\t"
+    "vld1.8 {d31[]}, [r3]!\n\t"
+    "vmlal.s8 q8,  d27, d28\n\t"
+    "vmlal.s8 q9,  d27, d29\n\t"
+    "vmlal.s8 q10, d27, d30\n\t"
+    "vmlal.s8 q11, d27, d31\n\t"
+    "vld1.8 {d24-d27}, [r4]!\n\t"
+    "vld1.8 {d28[]}, [r0]!\n\t"
+    "vld1.8 {d29[]}, [r1]!\n\t"
+    "vld1.8 {d30[]}, [r2]!\n\t"
+    "vld1.8 {d31[]}, [r3]!\n\t"
+    "vmlal.s8 q8,  d24, d28\n\t"
+    "vmlal.s8 q9,  d24, d29\n\t"
+    "vmlal.s8 q10, d24, d30\n\t"
+    "vmlal.s8 q11, d24, d31\n\t"
+    "vld1.8 {d28[]}, [r0]!\n\t"
+    "vld1.8 {d29[]}, [r1]!\n\t"
+    "vld1.8 {d30[]}, [r2]!\n\t"
+    "vld1.8 {d31[]}, [r3]!\n\t"
+    "vmlal.s8 q8,  d25, d28\n\t"
+    "vmlal.s8 q9,  d25, d29\n\t"
+    "vmlal.s8 q10, d25, d30\n\t"
+    "vmlal.s8 q11, d25, d31\n\t"
+    "vld1.8 {d28[]}, [r0]!\n\t"
+    "vld1.8 {d29[]}, [r1]!\n\t"
+    "vld1.8 {d30[]}, [r2]!\n\t"
+    "vld1.8 {d31[]}, [r3]!\n\t"
+    "vmlal.s8 q8,  d26, d28\n\t"
+    "vmlal.s8 q9,  d26, d29\n\t"
+    "vmlal.s8 q10, d26, d30\n\t"
+    "vmlal.s8 q11, d26, d31\n\t"
+    "vld1.8 {d28[]}, [r0]!\n\t"
+    "vld1.8 {d29[]}, [r1]!\n\t"
+    "vld1.8 {d30[]}, [r2]!\n\t"
+    "vld1.8 {d31[]}, [r3]!\n\t"
+    "vmlal.s8 q8,  d27, d28\n\t"
+    "vmlal.s8 q9,  d27, d29\n\t"
+    "vmlal.s8 q10, d27, d30\n\t"
+    "vmlal.s8 q11, d27, d31\n\t"
+    "vaddw.s16 q0, q0, d16\n\t"
+    "vaddw.s16 q1, q1, d17\n\t"
+    "vaddw.s16 q2, q2, d18\n\t"
+    "vaddw.s16 q3, q3, d19\n\t"
+    "vaddw.s16 q4, q4, d20\n\t"
+    "vaddw.s16 q5, q5, d21\n\t"
+    "vaddw.s16 q6, q6, d22\n\t"
+    "vaddw.s16 q7, q7, d23\n\t"
+    "subs r5, r5, #1\n\t"
+    "bne 1b\n\t"
+    "2:\n\t"
+    "vst1.32 {d0-d3},   [r6]!\n\t"
+    "vst1.32 {d4-d7},   [r6]!\n\t"
+    "vst1.32 {d8-d11},  [r6]!\n\t"
+    "vst1.32 {d12-d15}, [r6]!\n\t"
+    "vpop {d8-d15}\n\t"
+    "pop {r4, r5, r6, pc}\n\t"
+    ".size serce_qgemm_s6_4x8_neon, .-serce_qgemm_s6_4x8_neon\n\t"
+    "\n\t"
+    ".align 2\n\t"
+    ".global serce_qgemm_s8_4x8_neon\n\t"
+    ".type serce_qgemm_s8_4x8_neon, %function\n\t"
+    "serce_qgemm_s8_4x8_neon:\n\t"
+    "push {r4, r5, r6, lr}\n\t"
+    "vpush {d8-d15}\n\t"
+    "ldr r4, [sp, #80]\n\t"
+    "ldr r5, [sp, #84]\n\t"
+    "ldr r6, [sp, #88]\n\t"
+    "vmov.i32 q0, #0\n\t"
+    "vmov.i32 q1, #0\n\t"
+    "vmov.i32 q2, #0\n\t"
+    "vmov.i32 q3, #0\n\t"
+    "vmov.i32 q4, #0\n\t"
+    "vmov.i32 q5, #0\n\t"
+    "vmov.i32 q6, #0\n\t"
+    "vmov.i32 q7, #0\n\t"
+    "cmp r5, #0\n\t"
+    "ble 3f\n\t"
+    "lsrs r12, r5, #1\n\t"
+    "beq 2f\n\t"
+    "1:\n\t"
+    "vld1.8 {d24-d27}, [r4]!\n\t"
+    "vld1.8 {d28[]}, [r0]!\n\t"
+    "vld1.8 {d29[]}, [r1]!\n\t"
+    "vld1.8 {d30[]}, [r2]!\n\t"
+    "vld1.8 {d31[]}, [r3]!\n\t"
+    "vmull.s8 q8,  d24, d28\n\t"
+    "vmull.s8 q9,  d24, d29\n\t"
+    "vmull.s8 q10, d24, d30\n\t"
+    "vmull.s8 q11, d24, d31\n\t"
+    "vld1.8 {d28[]}, [r0]!\n\t"
+    "vld1.8 {d29[]}, [r1]!\n\t"
+    "vld1.8 {d30[]}, [r2]!\n\t"
+    "vld1.8 {d31[]}, [r3]!\n\t"
+    "vmlal.s8 q8,  d25, d28\n\t"
+    "vmlal.s8 q9,  d25, d29\n\t"
+    "vmlal.s8 q10, d25, d30\n\t"
+    "vmlal.s8 q11, d25, d31\n\t"
+    "vaddw.s16 q0, q0, d16\n\t"
+    "vaddw.s16 q1, q1, d17\n\t"
+    "vaddw.s16 q2, q2, d18\n\t"
+    "vaddw.s16 q3, q3, d19\n\t"
+    "vaddw.s16 q4, q4, d20\n\t"
+    "vaddw.s16 q5, q5, d21\n\t"
+    "vaddw.s16 q6, q6, d22\n\t"
+    "vaddw.s16 q7, q7, d23\n\t"
+    "vld1.8 {d28[]}, [r0]!\n\t"
+    "vld1.8 {d29[]}, [r1]!\n\t"
+    "vld1.8 {d30[]}, [r2]!\n\t"
+    "vld1.8 {d31[]}, [r3]!\n\t"
+    "vmull.s8 q8,  d26, d28\n\t"
+    "vmull.s8 q9,  d26, d29\n\t"
+    "vmull.s8 q10, d26, d30\n\t"
+    "vmull.s8 q11, d26, d31\n\t"
+    "vld1.8 {d28[]}, [r0]!\n\t"
+    "vld1.8 {d29[]}, [r1]!\n\t"
+    "vld1.8 {d30[]}, [r2]!\n\t"
+    "vld1.8 {d31[]}, [r3]!\n\t"
+    "vmlal.s8 q8,  d27, d28\n\t"
+    "vmlal.s8 q9,  d27, d29\n\t"
+    "vmlal.s8 q10, d27, d30\n\t"
+    "vmlal.s8 q11, d27, d31\n\t"
+    "vaddw.s16 q0, q0, d16\n\t"
+    "vaddw.s16 q1, q1, d17\n\t"
+    "vaddw.s16 q2, q2, d18\n\t"
+    "vaddw.s16 q3, q3, d19\n\t"
+    "vaddw.s16 q4, q4, d20\n\t"
+    "vaddw.s16 q5, q5, d21\n\t"
+    "vaddw.s16 q6, q6, d22\n\t"
+    "vaddw.s16 q7, q7, d23\n\t"
+    "subs r12, r12, #1\n\t"
+    "bne 1b\n\t"
+    "2:\n\t"
+    "tst r5, #1\n\t"
+    "beq 3f\n\t"
+    "vld1.8 {d24-d25}, [r4]!\n\t"
+    "vld1.8 {d28[]}, [r0]!\n\t"
+    "vld1.8 {d29[]}, [r1]!\n\t"
+    "vld1.8 {d30[]}, [r2]!\n\t"
+    "vld1.8 {d31[]}, [r3]!\n\t"
+    "vmull.s8 q8,  d24, d28\n\t"
+    "vmull.s8 q9,  d24, d29\n\t"
+    "vmull.s8 q10, d24, d30\n\t"
+    "vmull.s8 q11, d24, d31\n\t"
+    "vld1.8 {d28[]}, [r0]!\n\t"
+    "vld1.8 {d29[]}, [r1]!\n\t"
+    "vld1.8 {d30[]}, [r2]!\n\t"
+    "vld1.8 {d31[]}, [r3]!\n\t"
+    "vmlal.s8 q8,  d25, d28\n\t"
+    "vmlal.s8 q9,  d25, d29\n\t"
+    "vmlal.s8 q10, d25, d30\n\t"
+    "vmlal.s8 q11, d25, d31\n\t"
+    "vaddw.s16 q0, q0, d16\n\t"
+    "vaddw.s16 q1, q1, d17\n\t"
+    "vaddw.s16 q2, q2, d18\n\t"
+    "vaddw.s16 q3, q3, d19\n\t"
+    "vaddw.s16 q4, q4, d20\n\t"
+    "vaddw.s16 q5, q5, d21\n\t"
+    "vaddw.s16 q6, q6, d22\n\t"
+    "vaddw.s16 q7, q7, d23\n\t"
+    "3:\n\t"
+    "vst1.32 {d0-d3},   [r6]!\n\t"
+    "vst1.32 {d4-d7},   [r6]!\n\t"
+    "vst1.32 {d8-d11},  [r6]!\n\t"
+    "vst1.32 {d12-d15}, [r6]!\n\t"
+    "vpop {d8-d15}\n\t"
+    "pop {r4, r5, r6, pc}\n\t"
+    ".size serce_qgemm_s8_4x8_neon, .-serce_qgemm_s8_4x8_neon\n\t"
+    "\n\t"
+    ".align 2\n\t"
+    ".global serce_qgemm_s6_panel_neon\n\t"
+    ".type serce_qgemm_s6_panel_neon, %function\n\t"
+    "serce_qgemm_s6_panel_neon:\n\t"
+    /* r0=xq, r1=x_stride, r2=wp, r3=k8, [sp+0]=sx, [sp+4]=sw, [sp+8]=bias, [sp+12]=y, [sp+16]=y_stride_b, [sp+20]=groups */
+    "push {r4-r11, lr}\n\t"
+    "sub sp, sp, #4\n\t"
+    "vpush {d8-d15}\n\t"
+    "ldr r11, [sp, #124]\n\t"
+    "cmp r11, #0\n\t"
+    "ble 9f\n\t"
+    "cmp r3, #0\n\t"
+    "ble 9f\n\t"
+    "ldr lr,  [sp, #104]\n\t"  /* sx */
+    "ldr r10, [sp, #116]\n\t"  /* y */
+    "0:\n\t"
+    "mov r4, r0\n\t"
+    "add r5, r0, r1\n\t"
+    "add r6, r5, r1\n\t"
+    "add r7, r6, r1\n\t"
+    "mov r8, r2\n\t"
+    "mov r9, r3\n\t"
+    "vmov.i32 q0, #0\n\t"
+    "vmov.i32 q1, #0\n\t"
+    "vmov.i32 q2, #0\n\t"
+    "vmov.i32 q3, #0\n\t"
+    "vmov.i32 q4, #0\n\t"
+    "vmov.i32 q5, #0\n\t"
+    "vmov.i32 q6, #0\n\t"
+    "vmov.i32 q7, #0\n\t"
+    "1:\n\t"
+    "vld1.8 {d24-d27}, [r8]!\n\t"
+    "vld1.8 {d28[]}, [r4]!\n\t"
+    "vld1.8 {d29[]}, [r5]!\n\t"
+    "vld1.8 {d30[]}, [r6]!\n\t"
+    "vld1.8 {d31[]}, [r7]!\n\t"
+    "vmull.s8 q8,  d24, d28\n\t"
+    "vmull.s8 q9,  d24, d29\n\t"
+    "vmull.s8 q10, d24, d30\n\t"
+    "vmull.s8 q11, d24, d31\n\t"
+    "vld1.8 {d28[]}, [r4]!\n\t"
+    "vld1.8 {d29[]}, [r5]!\n\t"
+    "vld1.8 {d30[]}, [r6]!\n\t"
+    "vld1.8 {d31[]}, [r7]!\n\t"
+    "vmlal.s8 q8,  d25, d28\n\t"
+    "vmlal.s8 q9,  d25, d29\n\t"
+    "vmlal.s8 q10, d25, d30\n\t"
+    "vmlal.s8 q11, d25, d31\n\t"
+    "vld1.8 {d28[]}, [r4]!\n\t"
+    "vld1.8 {d29[]}, [r5]!\n\t"
+    "vld1.8 {d30[]}, [r6]!\n\t"
+    "vld1.8 {d31[]}, [r7]!\n\t"
+    "vmlal.s8 q8,  d26, d28\n\t"
+    "vmlal.s8 q9,  d26, d29\n\t"
+    "vmlal.s8 q10, d26, d30\n\t"
+    "vmlal.s8 q11, d26, d31\n\t"
+    "vld1.8 {d28[]}, [r4]!\n\t"
+    "vld1.8 {d29[]}, [r5]!\n\t"
+    "vld1.8 {d30[]}, [r6]!\n\t"
+    "vld1.8 {d31[]}, [r7]!\n\t"
+    "vmlal.s8 q8,  d27, d28\n\t"
+    "vmlal.s8 q9,  d27, d29\n\t"
+    "vmlal.s8 q10, d27, d30\n\t"
+    "vmlal.s8 q11, d27, d31\n\t"
+    "vld1.8 {d24-d27}, [r8]!\n\t"
+    "vld1.8 {d28[]}, [r4]!\n\t"
+    "vld1.8 {d29[]}, [r5]!\n\t"
+    "vld1.8 {d30[]}, [r6]!\n\t"
+    "vld1.8 {d31[]}, [r7]!\n\t"
+    "vmlal.s8 q8,  d24, d28\n\t"
+    "vmlal.s8 q9,  d24, d29\n\t"
+    "vmlal.s8 q10, d24, d30\n\t"
+    "vmlal.s8 q11, d24, d31\n\t"
+    "vld1.8 {d28[]}, [r4]!\n\t"
+    "vld1.8 {d29[]}, [r5]!\n\t"
+    "vld1.8 {d30[]}, [r6]!\n\t"
+    "vld1.8 {d31[]}, [r7]!\n\t"
+    "vmlal.s8 q8,  d25, d28\n\t"
+    "vmlal.s8 q9,  d25, d29\n\t"
+    "vmlal.s8 q10, d25, d30\n\t"
+    "vmlal.s8 q11, d25, d31\n\t"
+    "vld1.8 {d28[]}, [r4]!\n\t"
+    "vld1.8 {d29[]}, [r5]!\n\t"
+    "vld1.8 {d30[]}, [r6]!\n\t"
+    "vld1.8 {d31[]}, [r7]!\n\t"
+    "vmlal.s8 q8,  d26, d28\n\t"
+    "vmlal.s8 q9,  d26, d29\n\t"
+    "vmlal.s8 q10, d26, d30\n\t"
+    "vmlal.s8 q11, d26, d31\n\t"
+    "vld1.8 {d28[]}, [r4]!\n\t"
+    "vld1.8 {d29[]}, [r5]!\n\t"
+    "vld1.8 {d30[]}, [r6]!\n\t"
+    "vld1.8 {d31[]}, [r7]!\n\t"
+    "vmlal.s8 q8,  d27, d28\n\t"
+    "vmlal.s8 q9,  d27, d29\n\t"
+    "vmlal.s8 q10, d27, d30\n\t"
+    "vmlal.s8 q11, d27, d31\n\t"
+    "vaddw.s16 q0, q0, d16\n\t"
+    "vaddw.s16 q1, q1, d17\n\t"
+    "vaddw.s16 q2, q2, d18\n\t"
+    "vaddw.s16 q3, q3, d19\n\t"
+    "vaddw.s16 q4, q4, d20\n\t"
+    "vaddw.s16 q5, q5, d21\n\t"
+    "vaddw.s16 q6, q6, d22\n\t"
+    "vaddw.s16 q7, q7, d23\n\t"
+    "subs r9, r9, #1\n\t"
+    "bne 1b\n\t"
+    "ldr r8, [sp, #108]\n\t"  /* sw */
+    "vld1.32 {d16-d19}, [r8]\n\t"
+    "ldr r8, [sp, #112]\n\t"  /* bias */
+    "cmp r8, #0\n\t"
+    "vmov.i32 q10, #0\n\t"
+    "vmov.i32 q11, #0\n\t"
+    "beq 2f\n\t"
+    "vld1.32 {d20-d23}, [r8]\n\t"
+    "2:\n\t"
+    "ldr r8, [sp, #120]\n\t"  /* y_stride_b */
+    "ldr r9, [lr], #4\n\t"
+    "vdup.32 q12, r9\n\t"
+    "vmul.f32 q13, q12, q8\n\t"
+    "vmul.f32 q12, q12, q9\n\t"
+    "vcvt.f32.s32 q0, q0\n\t"
+    "vcvt.f32.s32 q1, q1\n\t"
+    "vorr q14, q10, q10\n\t"
+    "vorr q15, q11, q11\n\t"
+    "vmla.f32 q14, q0, q13\n\t"
+    "vmla.f32 q15, q1, q12\n\t"
+    "vst1.32 {d28-d31}, [r10], r8\n\t"
+    "ldr r9, [lr], #4\n\t"
+    "vdup.32 q12, r9\n\t"
+    "vmul.f32 q13, q12, q8\n\t"
+    "vmul.f32 q12, q12, q9\n\t"
+    "vcvt.f32.s32 q2, q2\n\t"
+    "vcvt.f32.s32 q3, q3\n\t"
+    "vorr q14, q10, q10\n\t"
+    "vorr q15, q11, q11\n\t"
+    "vmla.f32 q14, q2, q13\n\t"
+    "vmla.f32 q15, q3, q12\n\t"
+    "vst1.32 {d28-d31}, [r10], r8\n\t"
+    "ldr r9, [lr], #4\n\t"
+    "vdup.32 q12, r9\n\t"
+    "vmul.f32 q13, q12, q8\n\t"
+    "vmul.f32 q12, q12, q9\n\t"
+    "vcvt.f32.s32 q4, q4\n\t"
+    "vcvt.f32.s32 q5, q5\n\t"
+    "vorr q14, q10, q10\n\t"
+    "vorr q15, q11, q11\n\t"
+    "vmla.f32 q14, q4, q13\n\t"
+    "vmla.f32 q15, q5, q12\n\t"
+    "vst1.32 {d28-d31}, [r10], r8\n\t"
+    "ldr r9, [lr], #4\n\t"
+    "vdup.32 q12, r9\n\t"
+    "vmul.f32 q13, q12, q8\n\t"
+    "vmul.f32 q12, q12, q9\n\t"
+    "vcvt.f32.s32 q6, q6\n\t"
+    "vcvt.f32.s32 q7, q7\n\t"
+    "vorr q14, q10, q10\n\t"
+    "vorr q15, q11, q11\n\t"
+    "vmla.f32 q14, q6, q13\n\t"
+    "vmla.f32 q15, q7, q12\n\t"
+    "vst1.32 {d28-d31}, [r10], r8\n\t"
+    "add r0, r0, r1, lsl #2\n\t"
+    "subs r11, r11, #1\n\t"
+    "bne 0b\n\t"
+    "9:\n\t"
+    "vpop {d8-d15}\n\t"
+    "add sp, sp, #4\n\t"
+    "pop {r4-r11, pc}\n\t"
+    ".size serce_qgemm_s6_panel_neon, .-serce_qgemm_s6_panel_neon\n\t"
+    "\n\t"
+    ".align 2\n\t"
+    ".global serce_qgemm_s8_panel_neon\n\t"
+    ".type serce_qgemm_s8_panel_neon, %function\n\t"
+    "serce_qgemm_s8_panel_neon:\n\t"
+    /* r0=xq, r1=x_stride, r2=wp, r3=k2, [sp+0]=sx, [sp+4]=sw, [sp+8]=bias, [sp+12]=y, [sp+16]=y_stride_b, [sp+20]=groups */
+    "push {r4-r11, lr}\n\t"
+    "sub sp, sp, #4\n\t"
+    "vpush {d8-d15}\n\t"
+    "ldr r11, [sp, #124]\n\t"
+    "cmp r11, #0\n\t"
+    "ble 9f\n\t"
+    "cmp r3, #0\n\t"
+    "ble 9f\n\t"
+    "ldr lr,  [sp, #104]\n\t"  /* sx */
+    "ldr r10, [sp, #116]\n\t"  /* y */
+    "0:\n\t"
+    "mov r4, r0\n\t"
+    "add r5, r0, r1\n\t"
+    "add r6, r5, r1\n\t"
+    "add r7, r6, r1\n\t"
+    "mov r8, r2\n\t"
+    "vmov.i32 q0, #0\n\t"
+    "vmov.i32 q1, #0\n\t"
+    "vmov.i32 q2, #0\n\t"
+    "vmov.i32 q3, #0\n\t"
+    "vmov.i32 q4, #0\n\t"
+    "vmov.i32 q5, #0\n\t"
+    "vmov.i32 q6, #0\n\t"
+    "vmov.i32 q7, #0\n\t"
+    "lsrs r12, r3, #1\n\t"
+    "beq 2f\n\t"
+    "1:\n\t"
+    "vld1.8 {d24-d27}, [r8]!\n\t"
+    "vld1.8 {d28[]}, [r4]!\n\t"
+    "vld1.8 {d29[]}, [r5]!\n\t"
+    "vld1.8 {d30[]}, [r6]!\n\t"
+    "vld1.8 {d31[]}, [r7]!\n\t"
+    "vmull.s8 q8,  d24, d28\n\t"
+    "vmull.s8 q9,  d24, d29\n\t"
+    "vmull.s8 q10, d24, d30\n\t"
+    "vmull.s8 q11, d24, d31\n\t"
+    "vld1.8 {d28[]}, [r4]!\n\t"
+    "vld1.8 {d29[]}, [r5]!\n\t"
+    "vld1.8 {d30[]}, [r6]!\n\t"
+    "vld1.8 {d31[]}, [r7]!\n\t"
+    "vmlal.s8 q8,  d25, d28\n\t"
+    "vmlal.s8 q9,  d25, d29\n\t"
+    "vmlal.s8 q10, d25, d30\n\t"
+    "vmlal.s8 q11, d25, d31\n\t"
+    "vaddw.s16 q0, q0, d16\n\t"
+    "vaddw.s16 q1, q1, d17\n\t"
+    "vaddw.s16 q2, q2, d18\n\t"
+    "vaddw.s16 q3, q3, d19\n\t"
+    "vaddw.s16 q4, q4, d20\n\t"
+    "vaddw.s16 q5, q5, d21\n\t"
+    "vaddw.s16 q6, q6, d22\n\t"
+    "vaddw.s16 q7, q7, d23\n\t"
+    "vld1.8 {d28[]}, [r4]!\n\t"
+    "vld1.8 {d29[]}, [r5]!\n\t"
+    "vld1.8 {d30[]}, [r6]!\n\t"
+    "vld1.8 {d31[]}, [r7]!\n\t"
+    "vmull.s8 q8,  d26, d28\n\t"
+    "vmull.s8 q9,  d26, d29\n\t"
+    "vmull.s8 q10, d26, d30\n\t"
+    "vmull.s8 q11, d26, d31\n\t"
+    "vld1.8 {d28[]}, [r4]!\n\t"
+    "vld1.8 {d29[]}, [r5]!\n\t"
+    "vld1.8 {d30[]}, [r6]!\n\t"
+    "vld1.8 {d31[]}, [r7]!\n\t"
+    "vmlal.s8 q8,  d27, d28\n\t"
+    "vmlal.s8 q9,  d27, d29\n\t"
+    "vmlal.s8 q10, d27, d30\n\t"
+    "vmlal.s8 q11, d27, d31\n\t"
+    "vaddw.s16 q0, q0, d16\n\t"
+    "vaddw.s16 q1, q1, d17\n\t"
+    "vaddw.s16 q2, q2, d18\n\t"
+    "vaddw.s16 q3, q3, d19\n\t"
+    "vaddw.s16 q4, q4, d20\n\t"
+    "vaddw.s16 q5, q5, d21\n\t"
+    "vaddw.s16 q6, q6, d22\n\t"
+    "vaddw.s16 q7, q7, d23\n\t"
+    "subs r12, r12, #1\n\t"
+    "bne 1b\n\t"
+    "2:\n\t"
+    "tst r3, #1\n\t"
+    "beq 3f\n\t"
+    "vld1.8 {d24-d25}, [r8]!\n\t"
+    "vld1.8 {d28[]}, [r4]!\n\t"
+    "vld1.8 {d29[]}, [r5]!\n\t"
+    "vld1.8 {d30[]}, [r6]!\n\t"
+    "vld1.8 {d31[]}, [r7]!\n\t"
+    "vmull.s8 q8,  d24, d28\n\t"
+    "vmull.s8 q9,  d24, d29\n\t"
+    "vmull.s8 q10, d24, d30\n\t"
+    "vmull.s8 q11, d24, d31\n\t"
+    "vld1.8 {d28[]}, [r4]!\n\t"
+    "vld1.8 {d29[]}, [r5]!\n\t"
+    "vld1.8 {d30[]}, [r6]!\n\t"
+    "vld1.8 {d31[]}, [r7]!\n\t"
+    "vmlal.s8 q8,  d25, d28\n\t"
+    "vmlal.s8 q9,  d25, d29\n\t"
+    "vmlal.s8 q10, d25, d30\n\t"
+    "vmlal.s8 q11, d25, d31\n\t"
+    "vaddw.s16 q0, q0, d16\n\t"
+    "vaddw.s16 q1, q1, d17\n\t"
+    "vaddw.s16 q2, q2, d18\n\t"
+    "vaddw.s16 q3, q3, d19\n\t"
+    "vaddw.s16 q4, q4, d20\n\t"
+    "vaddw.s16 q5, q5, d21\n\t"
+    "vaddw.s16 q6, q6, d22\n\t"
+    "vaddw.s16 q7, q7, d23\n\t"
+    "3:\n\t"
+    "ldr r8, [sp, #108]\n\t"  /* sw */
+    "vld1.32 {d16-d19}, [r8]\n\t"
+    "ldr r8, [sp, #112]\n\t"  /* bias */
+    "cmp r8, #0\n\t"
+    "vmov.i32 q10, #0\n\t"
+    "vmov.i32 q11, #0\n\t"
+    "beq 4f\n\t"
+    "vld1.32 {d20-d23}, [r8]\n\t"
+    "4:\n\t"
+    "ldr r8, [sp, #120]\n\t"  /* y_stride_b */
+    "ldr r9, [lr], #4\n\t"
+    "vdup.32 q12, r9\n\t"
+    "vmul.f32 q13, q12, q8\n\t"
+    "vmul.f32 q12, q12, q9\n\t"
+    "vcvt.f32.s32 q0, q0\n\t"
+    "vcvt.f32.s32 q1, q1\n\t"
+    "vorr q14, q10, q10\n\t"
+    "vorr q15, q11, q11\n\t"
+    "vmla.f32 q14, q0, q13\n\t"
+    "vmla.f32 q15, q1, q12\n\t"
+    "vst1.32 {d28-d31}, [r10], r8\n\t"
+    "ldr r9, [lr], #4\n\t"
+    "vdup.32 q12, r9\n\t"
+    "vmul.f32 q13, q12, q8\n\t"
+    "vmul.f32 q12, q12, q9\n\t"
+    "vcvt.f32.s32 q2, q2\n\t"
+    "vcvt.f32.s32 q3, q3\n\t"
+    "vorr q14, q10, q10\n\t"
+    "vorr q15, q11, q11\n\t"
+    "vmla.f32 q14, q2, q13\n\t"
+    "vmla.f32 q15, q3, q12\n\t"
+    "vst1.32 {d28-d31}, [r10], r8\n\t"
+    "ldr r9, [lr], #4\n\t"
+    "vdup.32 q12, r9\n\t"
+    "vmul.f32 q13, q12, q8\n\t"
+    "vmul.f32 q12, q12, q9\n\t"
+    "vcvt.f32.s32 q4, q4\n\t"
+    "vcvt.f32.s32 q5, q5\n\t"
+    "vorr q14, q10, q10\n\t"
+    "vorr q15, q11, q11\n\t"
+    "vmla.f32 q14, q4, q13\n\t"
+    "vmla.f32 q15, q5, q12\n\t"
+    "vst1.32 {d28-d31}, [r10], r8\n\t"
+    "ldr r9, [lr], #4\n\t"
+    "vdup.32 q12, r9\n\t"
+    "vmul.f32 q13, q12, q8\n\t"
+    "vmul.f32 q12, q12, q9\n\t"
+    "vcvt.f32.s32 q6, q6\n\t"
+    "vcvt.f32.s32 q7, q7\n\t"
+    "vorr q14, q10, q10\n\t"
+    "vorr q15, q11, q11\n\t"
+    "vmla.f32 q14, q6, q13\n\t"
+    "vmla.f32 q15, q7, q12\n\t"
+    "vst1.32 {d28-d31}, [r10], r8\n\t"
+    "add r0, r0, r1, lsl #2\n\t"
+    "subs r11, r11, #1\n\t"
+    "bne 0b\n\t"
+    "9:\n\t"
+    "vpop {d8-d15}\n\t"
+    "add sp, sp, #4\n\t"
+    "pop {r4-r11, pc}\n\t"
+    ".size serce_qgemm_s8_panel_neon, .-serce_qgemm_s8_panel_neon\n\t"
+#if defined(__thumb__)
+    ".thumb\n\t"
+#endif
+);
 #endif
 
 typedef struct {
@@ -1173,7 +1796,7 @@ static void dec_loop(const serce_model *m, int l, const float *spk_bn, float *x,
     layer_norm(&fused, x, F, s->h);
     linear(&m->dec_qkv[l], s->h, F, s->qkv);
     rope_qk(s->qkv, F, 3 * DEC, DEC, HEADS);
-    attention(s->qkv, F, DEC, HEADS, WINDOW_HALF, WINDOW_HALF, s->att, s->scores);
+    attention(s->qkv, F, DEC, HEADS, WINDOW_HALF, WINDOW_HALF, s->att, s->scores, NULL);
     linear(&m->dec_proj[l], s->att, F, s->tmp);
     add(x, s->tmp, n);
 
@@ -1183,18 +1806,20 @@ static void dec_loop(const serce_model *m, int l, const float *spk_bn, float *x,
     linear(&m->dec_pw[l], s->att, F, s->tmp);
     add(x, s->tmp, n);
 
-    layer_norm(&m->dec_norm2, x, F, s->h);
-    linear(&m->dec_fc1[l], s->h, F, s->big);
-    gelu_all(s->big, (size_t)F * 4 * DEC);
-    linear(&m->dec_fc2[l], s->big, F, s->tmp);
-    add(x, s->tmp, n);
+    enum { DEC_TILE = 16 };
+    for (int t0 = 0; t0 < F; t0 += DEC_TILE) {
+        const int rows = F - t0 < DEC_TILE ? F - t0 : DEC_TILE;
+        float *xt = x + (size_t)t0 * DEC;
+        layer_norm(&m->dec_norm2, xt, rows, s->h);
+        serce_ffn_gelu_gated(&m->dec_fc1[l], &m->dec_fc2[l], s->h, xt, NULL, 0.0f, NULL, NULL, rows, xt);
+    }
 }
 
 /* ---------------------------------------------------------------- flow pitch predictor (pitch_flow.py) */
 
 /* Speaker FiLM on h, then n ConvNeXt blocks of width dim; d is scratch. */
 static void cnx_stack(const linear_t *film, const cnx_block_t *blocks, int n, int dim, const float *spk_bn, float *h, float *d,
-                      int F, scratch_t *s) {
+                      int F) {
     float g[2 * VOC];
     linear(film, spk_bn, 1, g);
     for (int t = 0; t < F; t++)
@@ -1202,11 +1827,13 @@ static void cnx_stack(const linear_t *film, const cnx_block_t *blocks, int n, in
     for (int i = 0; i < n; i++) {
         const cnx_block_t *b = &blocks[i];
         dwconv(&b->dw, h, F, d);
-        layer_norm(&b->norm, d, F, d);
-        linear(&b->pw1, d, F, s->big);
-        gelu_all(s->big, (size_t)F * 3 * dim);
-        linear(&b->pw2, s->big, F, d);
-        add_gated_rows(h, h, d, b->gamma, F, dim);
+        enum { CNX_TILE = 18 };
+        for (int t0 = 0; t0 < F; t0 += CNX_TILE) {
+            const int rows = F - t0 < CNX_TILE ? F - t0 : CNX_TILE;
+            float *ht = h + (size_t)t0 * dim, *dt = d + (size_t)t0 * dim;
+            layer_norm(&b->norm, dt, rows, dt);
+            serce_ffn_gelu_gated(&b->pw1, &b->pw2, dt, ht, b->gamma, 0.0f, NULL, NULL, rows, ht);
+        }
     }
 }
 
@@ -1214,7 +1841,7 @@ static void cnx_stack(const linear_t *film, const cnx_block_t *blocks, int n, in
 static void vocoder_head(const serce_model *m, const float *latents, const float *spk_bn, int F, float *o, scratch_t *s) {
     float *h = s->h, *d = s->tmp;
     conv1d(&m->voc_inp, latents, F, h);
-    cnx_stack(&m->voc_film, m->cnx, 3, VOC, spk_bn, h, d, F, s);
+    cnx_stack(&m->voc_film, m->cnx, 3, VOC, spk_bn, h, d, F);
     layer_norm(&m->voc_norm, h, F, d);
     linear(&m->voc_out, d, F, o);
 }
@@ -1245,7 +1872,7 @@ static void flow_velocity(const flow_t *f, const float *base, const float *z, fl
         adaln_norm(h, T, D, mod, mod + D, s->h);
         linear(&b->qkv, s->h, T, s->qkv);
         rope_qk(s->qkv, T, 3 * D, D, HEADS);
-        attention(s->qkv, T, D, HEADS, -1, -1, s->att, s->scores);
+        attention(s->qkv, T, D, HEADS, -1, -1, s->att, s->scores, s->att_work);
         linear(&b->proj, s->att, T, s->tmp);
         add_gated(h, mod + 2 * D, s->tmp, T);
 
@@ -1271,13 +1898,22 @@ static void flow_velocity(const flow_t *f, const float *base, const float *z, fl
 
 /* Noise (temperature x N(0, 1); 0 when rng is NULL) carried to residuals z (T x channels) by Euler steps. enc: T x ENC;
  * pred: the f0 predictor's (pitch, voiced logit) per token; log_dur: log1p(frames), T. */
+static size_t flow_arena_bytes(int T) {
+    return serce_align64(sizeof(float) * (size_t)T * FLOW_COND) +
+           serce_align64(sizeof(float) * (size_t)T * FLOW_DIM) * 2 +
+           serce_align64(sizeof(float) * (size_t)T * 2);
+}
+
 static int flow_sample(const serce_model *m, const float *enc, const float *pred, const float *log_dur, int T, uint64_t *rng, float *z,
-                       scratch_t *s) {
+                       scratch_t *s, serce_arena_t *a) {
     if (T <= 0) return 0;
     const flow_t *f = &m->flow;
     const int C = f->channels;
-    float *cond = malloc(sizeof(float) * T * FLOW_COND), *base = malloc(sizeof(float) * T * FLOW_DIM);
-    float *h = malloc(sizeof(float) * T * FLOW_DIM), *v = malloc(sizeof(float) * T * C);
+    const size_t mark = serce_arena_mark(a);
+    float *cond = serce_arena_alloc(a, sizeof(float) * (size_t)T * FLOW_COND);
+    float *base = serce_arena_alloc(a, sizeof(float) * (size_t)T * FLOW_DIM);
+    float *h = serce_arena_alloc(a, sizeof(float) * (size_t)T * FLOW_DIM);
+    float *v = serce_arena_alloc(a, sizeof(float) * (size_t)T * C);
     int rc = -1;
     if (!cond || !base || !h || !v) goto done;
     for (int i = 0; i < T; i++) {
@@ -1297,7 +1933,7 @@ static int flow_sample(const serce_model *m, const float *enc, const float *pred
     }
     rc = 0;
 done:
-    free(cond), free(base), free(h), free(v);
+    serce_arena_reset(a, mark);
     return rc;
 }
 
@@ -1436,30 +2072,53 @@ __attribute__((optimize("fp-contract=off"))) static float frame_f0(const float *
 
 /* Head output -> waveform ((F - 1) * hop samples): harmonic source shaped by the envelope and its minimum phase,
  * mixed with random-phase noise by the aperiodic share, inverse FFT, overlap-add. */
-int serce_vocode(const serce_model *m, const float *o, int F, uint64_t *rng, float *wav) {
+static size_t serce_vocode_arena_bytes(int F) {
+    enum { BATCH = 32 };
+#ifdef SERCE_SCALAR_KERNEL
+    const size_t phis_n = (size_t)BATCH * N_FREQ;
+#else
+    const size_t phis_n = (size_t)(BATCH + 10) * N_FREQ;
+#endif
+    return serce_align64(sizeof(float) * (size_t)F) +
+           serce_align64(sizeof(float) * ((size_t)F * SERCE_HOP + N_FFT)) +
+           serce_align64(sizeof(float) * N_FFT) +
+           serce_align64(sizeof(fftwf_complex) * N_FREQ) +
+           serce_align64(sizeof(float) * phis_n);
+}
+
+static int serce_vocode_arena(const serce_model *m, const float *o, int F, uint64_t *rng, float *wav, serce_arena_t *a) {
     if (m->wavehax.present || F < 1 || F > MAX_FRAMES) return -1;
     fast_floats();
+    void *own_raw = NULL;
+    serce_arena_t local = {0};
+    if (!a) {
+        const size_t cap = serce_vocode_arena_bytes(F);
+        own_raw = fftwf_malloc(cap + 64);
+        if (!own_raw) return -1;
+        local.base = (unsigned char *)(((uintptr_t)own_raw + 63u) & ~(uintptr_t)63u);
+        local.cap = cap;
+        a = &local;
+    }
+    const size_t mark = serce_arena_mark(a);
     const int n_out = (F - 1) * SERCE_HOP;
-    float *f0 = malloc(sizeof(float) * F), *src = malloc(sizeof(float) * ((size_t)F * SERCE_HOP + N_FFT));
-    float *frame = fftwf_malloc(sizeof(float) * N_FFT);
-    fftwf_complex *spec = fftwf_malloc(sizeof(fftwf_complex) * N_FREQ);
-    if (!f0 || !src || !frame || !spec) {
-        free(f0), free(src), fftwf_free(frame), fftwf_free(spec);
+    float *f0 = serce_arena_alloc(a, sizeof(float) * (size_t)F);
+    float *src = serce_arena_alloc(a, sizeof(float) * ((size_t)F * SERCE_HOP + N_FFT));
+    float *frame = serce_arena_alloc(a, sizeof(float) * N_FFT);
+    fftwf_complex *spec = serce_arena_alloc(a, sizeof(fftwf_complex) * N_FREQ);
+    enum { BATCH = 32 }; /* larger batch halves env_minphase DRAM reads; fused zero-init removes memset */
+#ifdef SERCE_SCALAR_KERNEL
+    float *phis = serce_arena_alloc(a, sizeof(float) * BATCH * N_FREQ);
+#else
+    float *phis = serce_arena_alloc(a, sizeof(float) * (BATCH + 10) * N_FREQ);
+#endif
+    if (!f0 || !src || !frame || !spec || !phis) {
+        serce_arena_reset(a, mark);
+        if (own_raw) fftwf_free(own_raw);
         return -1;
     }
     for (int t = 0; t < F; t++) f0[t] = frame_f0(o + (size_t)t * VOC_OUT);
     harmonic_source(f0, F, src);
     if (n_out > 0) memset(wav, 0, sizeof(float) * (size_t)n_out);
-    enum { BATCH = 32 }; /* larger batch halves env_minphase DRAM reads; fused zero-init removes memset */
-#ifdef SERCE_SCALAR_KERNEL
-    float *phis = malloc(sizeof(float) * BATCH * N_FREQ);
-#else
-    float *phis = malloc(sizeof(float) * (BATCH + 10) * N_FREQ);
-#endif
-    if (!phis) {
-        free(f0), free(src), fftwf_free(frame), fftwf_free(spec);
-        return -1;
-    }
     float log_env[BATCH][N_ENV];
 #ifndef SERCE_SCALAR_KERNEL
     float *env_b = phis + (size_t)BATCH * N_FREQ;
@@ -1493,8 +2152,8 @@ int serce_vocode(const serce_model *m, const float *o, int F, uint64_t *rng, flo
             sin_cos(phi[k], &sn, &c);
             const float h_re = spec[k][0] * c - spec[k][1] * sn, h_im = spec[k][0] * sn + spec[k][1] * c;
             const float aper = sigmoid_nn(ap[m->aper_idx[k][0]] * m->aper_w[k][0] + ap[m->aper_idx[k][1]] * m->aper_w[k][1]);
-            const float a = 1.0f - voiced * (1.0f - aper);
-            const float d = 1.0f - a * a;
+            const float a_val = 1.0f - voiced * (1.0f - aper);
+            const float d = 1.0f - a_val * a_val;
             const float coh = sqrtf(d > 1e-6f ? d : 1e-6f);
             float n_re = 1.0f, n_im = 0.0f;
             if (rng) {
@@ -1504,8 +2163,8 @@ int serce_vocode(const serce_model *m, const float *o, int F, uint64_t *rng, flo
                 n_im = tb[0] + r * (tb[1] - tb[0]);
                 n_re = tb[SIN_STEPS / 4] + r * (tb[SIN_STEPS / 4 + 1] - tb[SIN_STEPS / 4]);
             }
-            spec[k][0] = mag * (coh * h_re + a * n_re);
-            spec[k][1] = mag * (coh * h_im + a * n_im);
+            spec[k][0] = mag * (coh * h_re + a_val * n_re);
+            spec[k][1] = mag * (coh * h_im + a_val * n_im);
         }
 #else
         if (rng)
@@ -1516,25 +2175,25 @@ int serce_vocode(const serce_model *m, const float *o, int F, uint64_t *rng, flo
         }
         for (int k = 0; k < N_FREQ; k++) mag_a[k] = expf_nn(env_b[k]);
         for (int k = 0; k < N_FREQ; k++) {
-            const float a = 1.0f - voiced * (1.0f - sigmoid_nn(ap_b[k]));
-            a_arr[k] = a;
-            const float d = 1.0f - a * a;
+            const float a_val = 1.0f - voiced * (1.0f - sigmoid_nn(ap_b[k]));
+            a_arr[k] = a_val;
+            const float d = 1.0f - a_val * a_val;
             coh_a[k] = sqrtf(d > 1e-6f ? d : 1e-6f);
         }
         sin_cos_arr(phi, p_sn, p_cs, N_FREQ);
         if (rng) {
             sin_cos_arr(n_ph, n_sn, n_cs, N_FREQ);
             for (int k = 0; k < N_FREQ; k++) {
-                const float c = p_cs[k], sn = p_sn[k], mag = mag_a[k], coh = coh_a[k], a = a_arr[k];
+                const float c = p_cs[k], sn = p_sn[k], mag = mag_a[k], coh = coh_a[k], a_val = a_arr[k];
                 const float h_re = spec[k][0] * c - spec[k][1] * sn, h_im = spec[k][0] * sn + spec[k][1] * c;
-                spec[k][0] = mag * (coh * h_re + a * n_cs[k]);
-                spec[k][1] = mag * (coh * h_im + a * n_sn[k]);
+                spec[k][0] = mag * (coh * h_re + a_val * n_cs[k]);
+                spec[k][1] = mag * (coh * h_im + a_val * n_sn[k]);
             }
         } else {
             for (int k = 0; k < N_FREQ; k++) {
-                const float c = p_cs[k], sn = p_sn[k], mag = mag_a[k], coh = coh_a[k], a = a_arr[k];
+                const float c = p_cs[k], sn = p_sn[k], mag = mag_a[k], coh = coh_a[k], a_val = a_arr[k];
                 const float h_re = spec[k][0] * c - spec[k][1] * sn, h_im = spec[k][0] * sn + spec[k][1] * c;
-                spec[k][0] = mag * (coh * h_re + a);
+                spec[k][0] = mag * (coh * h_re + a_val);
                 spec[k][1] = mag * (coh * h_im);
             }
         }
@@ -1552,9 +2211,13 @@ int serce_vocode(const serce_model *m, const float *o, int F, uint64_t *rng, flo
 #endif
         for (; n < n1; n++) wav[start + n] += frame[n] * m->win_synthesis[n];
     }
-    free(phis);
-    free(f0), free(src), fftwf_free(frame), fftwf_free(spec);
+    serce_arena_reset(a, mark);
+    if (own_raw) fftwf_free(own_raw);
     return 0;
+}
+
+int serce_vocode(const serce_model *m, const float *o, int F, uint64_t *rng, float *wav) {
+    return serce_vocode_arena(m, o, F, rng, wav, NULL);
 }
 
 /* ---------------------------------------------------------------- forward_inference */
@@ -1574,8 +2237,10 @@ static int mark_switches(const int *tokens, int n, unsigned char *near) {
     return found;
 }
 
-int serce_synth(const serce_model *m, const int *tokens, int T, const float *spk, int n_ref, float dur_scale, uint64_t *rng, float **wav_out,
-                int *n_out, serce_debug *dbg) {
+void serce_scratch_free(void *scratch) { fftwf_free(scratch); }
+
+int serce_synth_reuse(const serce_model *m, const int *tokens, int T, const float *spk, int n_ref, float dur_scale, uint64_t *rng,
+                      float **wav_out, int *n_out, serce_debug *dbg, void **scratch, size_t *scratch_cap) {
     *wav_out = NULL;
     *n_out = 0;
     if (T < 1 || T > MAX_FRAMES || !isfinite(dur_scale) || dur_scale <= 0.0f) return -1;
@@ -1583,18 +2248,54 @@ int serce_synth(const serce_model *m, const int *tokens, int T, const float *spk
     for (int t = 0; t < T; t++)
         if (tokens[t] < 0 || tokens[t] >= m->vocab) return -1;
     int rc = -1, F = 0;
-    float *x = malloc(sizeof(float) * T * ENC), *pred = malloc(sizeof(float) * T * 2), *tok_in = NULL;
-    int *durs = malloc(sizeof(int) * T);
-    int *original_durs = m->word_gap_frames ? malloc(sizeof(int) * T) : NULL;
-    float *lat = NULL, *o = NULL, *wav = NULL, *pitch = NULL, *log_dur = NULL, *z = NULL, *mel = NULL, *src = NULL, *frames = NULL;
+    void *tok_raw = NULL, *frame_raw = NULL, *own_frame_raw = NULL;
+    const size_t att_n = 4 * (size_t)T * (ENC / HEADS) + (size_t)T * (size_t)T;
+    const size_t tok_cap = (dbg ? 0 : serce_align64(sizeof(float) * (size_t)T * ENC) +
+                                      serce_align64(sizeof(int) * (size_t)T)) +
+                           serce_align64(sizeof(float) * (size_t)T * 2) + /* pred */
+                           serce_align64(sizeof(float) * (size_t)T) +     /* log_dur */
+                           serce_align64(sizeof(float) * (size_t)T * 2) + /* z */
+                           serce_align64(sizeof(float) * (size_t)T * DEC) + /* tok_in */
+                           serce_align64(sizeof(float) * (size_t)T) +     /* pitch */
+                           (m->word_gap_frames ? serce_align64(sizeof(int) * (size_t)T) : 0) +
+                           serce_align64(sizeof(unsigned char) * (size_t)T) + /* near */
+                           serce_align64(sizeof(float) * (size_t)T * 2) + /* center */
+                           serce_align64(sizeof(float) * (size_t)T * 3 * DEC) + /* s.h */
+                           serce_align64(sizeof(float) * (size_t)T * 3 * DEC) + /* s.qkv */
+                           serce_align64(sizeof(float) * (size_t)T * DEC) +     /* s.att */
+                           serce_align64(sizeof(float) * (size_t)T * 4 * DEC) + /* s.big */
+                           serce_align64(sizeof(float) * (size_t)T * 3 * DEC) + /* s.tmp */
+                           serce_align64(sizeof(float) * (size_t)T) +           /* s.scores */
+                           serce_align64(sizeof(float) * att_n) +               /* s.att_work */
+                           flow_arena_bytes(T);
+    tok_raw = fftwf_malloc(tok_cap + 64);
+    serce_arena_t tok_a = {
+        .base = tok_raw ? (unsigned char *)(((uintptr_t)tok_raw + 63u) & ~(uintptr_t)63u) : NULL,
+        .cap = tok_cap,
+    };
+    float *x = dbg ? malloc(sizeof(float) * (size_t)T * ENC) : serce_arena_alloc(&tok_a, sizeof(float) * (size_t)T * ENC);
+    int *durs = dbg ? malloc(sizeof(int) * (size_t)T) : serce_arena_alloc(&tok_a, sizeof(int) * (size_t)T);
+    float *pred = serce_arena_alloc(&tok_a, sizeof(float) * (size_t)T * 2);
+    int *original_durs = m->word_gap_frames ? serce_arena_alloc(&tok_a, sizeof(int) * (size_t)T) : NULL;
+    float *log_dur = serce_arena_alloc(&tok_a, sizeof(float) * (size_t)T);
+    float *z = serce_arena_alloc(&tok_a, sizeof(float) * (size_t)T * 2);
+    float *tok_in = serce_arena_alloc(&tok_a, sizeof(float) * (size_t)T * DEC);
+    float *pitch = serce_arena_alloc(&tok_a, sizeof(float) * (size_t)T);
+    float *lat = NULL, *o = NULL, *wav = NULL, *mel = NULL, *src = NULL, *frames = NULL;
     float *center = NULL;
     unsigned char *near = NULL;
-    scratch_t s = {0};
-    /* text-length scratch; regrown for frames below */
-    s.h = malloc(sizeof(float) * T * 3 * DEC), s.qkv = malloc(sizeof(float) * T * 3 * DEC);
-    s.att = malloc(sizeof(float) * T * DEC), s.big = malloc(sizeof(float) * T * 4 * DEC);
-    s.tmp = malloc(sizeof(float) * T * 3 * DEC), s.scores = malloc(sizeof(float) * T);
-    if (!x || !pred || !durs || !s.h || !s.qkv || !s.att || !s.big || !s.tmp || !s.scores) goto done;
+    scratch_t s = {
+        .h = serce_arena_alloc(&tok_a, sizeof(float) * (size_t)T * 3 * DEC),
+        .qkv = serce_arena_alloc(&tok_a, sizeof(float) * (size_t)T * 3 * DEC),
+        .att = serce_arena_alloc(&tok_a, sizeof(float) * (size_t)T * DEC),
+        .big = serce_arena_alloc(&tok_a, sizeof(float) * (size_t)T * 4 * DEC),
+        .tmp = serce_arena_alloc(&tok_a, sizeof(float) * (size_t)T * 3 * DEC),
+        .scores = serce_arena_alloc(&tok_a, sizeof(float) * (size_t)T),
+        .att_work = serce_arena_alloc(&tok_a, sizeof(float) * att_n),
+    };
+    if (!tok_raw || !x || !pred || !durs || !log_dur || !z || !tok_in || !pitch ||
+        !s.h || !s.qkv || !s.att || !s.big || !s.tmp || !s.scores || !s.att_work)
+        goto done;
     if (m->word_gap_frames && !original_durs) goto done;
 
     float spk_proj[ENC], spk_bn[SPK_BN_MAX];
@@ -1605,19 +2306,17 @@ int serce_synth(const serce_model *m, const int *tokens, int T, const float *spk
         for (int c = 0; c < ENC; c++) x[t * ENC + c] = m->embed[(size_t)tokens[t] * ENC + c] + spk_proj[c];
     for (int i = 0; i < 3; i++) enc_block(&m->enc[i], x, T, HEADS, &s);
 
-    log_dur = malloc(sizeof(float) * T), z = malloc(sizeof(float) * T * 2);
-    tok_in = malloc(sizeof(float) * T * DEC), pitch = malloc(sizeof(float) * T);
-    if (!log_dur || !z || !tok_in || !pitch) goto done;
     var_pred(&m->dur, x, T, log_dur, &s);
     var_pred(&m->f0, x, T, pred, &s);
     if (m->mel.present) { /* mel_flow.py Prosody.draw */
-        if (flow_sample(m, x, pred, log_dur, T, rng, z, &s)) goto done;
+        if (flow_sample(m, x, pred, log_dur, T, rng, z, &s, &tok_a)) goto done;
         if (m->steady_switches && rng && (m->rhythm_temp > 0.0f || m->pitch_temp > 0.0f)) {
-            near = calloc((size_t)T, sizeof *near);
+            near = serce_arena_alloc(&tok_a, (size_t)T * sizeof *near);
             if (!near) goto done;
+            memset(near, 0, (size_t)T * sizeof *near);
             if (mark_switches(tokens, T, near)) {
-                center = malloc(sizeof(float) * T * 2);
-                if (!center || flow_sample(m, x, pred, log_dur, T, NULL, center, &s)) goto done;
+                center = serce_arena_alloc(&tok_a, sizeof(float) * (size_t)T * 2);
+                if (!center || flow_sample(m, x, pred, log_dur, T, NULL, center, &s, &tok_a)) goto done;
             }
         }
         for (int t = 0; t < T; t++) {
@@ -1634,9 +2333,9 @@ int serce_synth(const serce_model *m, const int *tokens, int T, const float *spk
         for (int t = 0; t < T; t++) log_dur[t] = (expf(fminf(fmaxf(log_dur[t], 0.0f), 6.0f)) - 1.0f) * dur_scale;
     }
     for (int t = 0; t < T; t++) {
-        const float frames = rintf(log_dur[t]);
-        if (!isfinite(frames)) goto done;
-        durs[t] = frames < 1.0f ? 1 : frames > MAX_FRAMES ? MAX_FRAMES : (int)frames;
+        const float frames_f = rintf(log_dur[t]);
+        if (!isfinite(frames_f)) goto done;
+        durs[t] = frames_f < 1.0f ? 1 : frames_f > MAX_FRAMES ? MAX_FRAMES : (int)frames_f;
         if (original_durs) {
             original_durs[t] = durs[t];
             if (t > 0 && t + 1 < T && durs[t] < m->word_gap_frames && serce_word_boundary(tokens[t-1], tokens[t], tokens[t+1]))
@@ -1647,7 +2346,7 @@ int serce_synth(const serce_model *m, const int *tokens, int T, const float *spk
         log_dur[t] = log1pf((float)durs[t]);
     }
     /* One pitch and voiced fraction per character; voiced snapped to whole frames (k / duration). */
-    if (m->flow.channels == 1 && flow_sample(m, x, pred, log_dur, T, rng, z, &s)) goto done;
+    if (m->flow.channels == 1 && flow_sample(m, x, pred, log_dur, T, rng, z, &s, &tok_a)) goto done;
     for (int t = 0; t < T; t++) {
         const float residual = m->flow.channels ? m->flow.mean + z[t] * m->flow.scale[m->flow.channels - 1] : 0.0f;
         pitch[t] = fminf(fmaxf(pred[t * 2] + residual, 4.1f), 6.4f);
@@ -1667,40 +2366,102 @@ int serce_synth(const serce_model *m, const int *tokens, int T, const float *spk
     }
     linear(&m->enc_to_dec, s.big, T, tok_in);
 
-    lat = malloc(sizeof(float) * F * DEC);
-    o = m->wavehax.present ? NULL : malloc(sizeof(float) * F * VOC_OUT);
-    free(s.h), free(s.qkv), free(s.att), free(s.big), free(s.tmp), free(s.scores);
-    s.h = malloc(sizeof(float) * F * GEN), s.qkv = malloc(sizeof(float) * F * 3 * DEC);
-    s.att = malloc(sizeof(float) * F * DEC), s.big = malloc(sizeof(float) * F * 4 * DEC);
-    s.tmp = malloc(sizeof(float) * F * GEN), s.scores = malloc(sizeof(float) * F);
-    if (!lat || (!m->wavehax.present && !o) || !s.h || !s.qkv || !s.att || !s.big || !s.tmp || !s.scores) goto done;
+    /* Compute peak frame-phase arena size and allocate ONE arena reused across Decoder -> MelFlow -> Vocoder. */
+    const size_t sz_lat = dbg ? 0 : serce_align64(sizeof(float) * (size_t)F * DEC);
+    const size_t sz_frames = m->mel.present ? serce_align64(sizeof(float) * (size_t)F * DEC) : 0;
+    const size_t sz_mel = (m->mel.present && !dbg) ? serce_align64(sizeof(float) * (size_t)F * MEL) : 0;
+    const size_t sz_o = (!m->wavehax.present && !dbg) ? serce_align64(sizeof(float) * (size_t)F * VOC_OUT) : 0;
+    const size_t sz_dec = serce_align64(sizeof(float) * (size_t)F * GEN) +
+                          serce_align64(sizeof(float) * (size_t)F * 3 * DEC) +
+                          serce_align64(sizeof(float) * (size_t)F * DEC) +
+                          serce_align64(sizeof(float) * (size_t)F * GEN) +
+                          serce_align64(sizeof(float) * (size_t)F);
+    size_t frame_cap = 0;
+    if (m->wavehax.present) {
+        const size_t p23 = sz_lat + sz_frames +
+                           (sz_dec > mel_flow_arena_bytes(F, n_ref) ? sz_dec : mel_flow_arena_bytes(F, n_ref));
+        const size_t p4 = wavehax_arena_bytes(F);
+        frame_cap = sz_mel + (p23 > p4 ? p23 : p4);
+    } else if (m->mel.present) {
+        const size_t sz_src = serce_align64(sizeof(float) * ((size_t)F * SERCE_HOP + N_FFT));
+        const size_t mf_b = mel_flow_arena_bytes(F, n_ref);
+        const size_t ref_b = refiner_arena_bytes(F);
+        frame_cap = sz_mel + sz_lat + sz_frames + sz_o + sz_dec + sz_src + (mf_b > ref_b ? mf_b : ref_b);
+    } else {
+        const size_t voc_b = serce_vocode_arena_bytes(F);
+        frame_cap = sz_lat + sz_o + (sz_dec > voc_b ? sz_dec : voc_b);
+    }
+    const size_t need_frame = frame_cap + 64;
+    if (scratch && scratch_cap) {
+        if (*scratch_cap < need_frame) {
+            void *grown = fftwf_malloc(need_frame);
+            if (!grown) goto done;
+            fftwf_free(*scratch);
+            *scratch = grown;
+            *scratch_cap = need_frame;
+        }
+        frame_raw = *scratch;
+    } else {
+        own_frame_raw = fftwf_malloc(need_frame);
+        frame_raw = own_frame_raw;
+    }
+    serce_arena_t frame_a = {
+        .base = frame_raw ? (unsigned char *)(((uintptr_t)frame_raw + 63u) & ~(uintptr_t)63u) : NULL,
+        .cap = frame_cap,
+    };
+    if (!frame_raw) goto done;
+
+    if (m->mel.present)
+        mel = dbg ? malloc(sizeof(float) * (size_t)F * MEL) : serce_arena_alloc(&frame_a, sizeof(float) * (size_t)F * MEL);
+    const size_t mark_after_mel = serce_arena_mark(&frame_a);
+    lat = dbg ? malloc(sizeof(float) * (size_t)F * DEC) : serce_arena_alloc(&frame_a, sizeof(float) * (size_t)F * DEC);
+    if (!m->wavehax.present)
+        o = dbg ? malloc(sizeof(float) * (size_t)F * VOC_OUT) : serce_arena_alloc(&frame_a, sizeof(float) * (size_t)F * VOC_OUT);
+    if (m->mel.present) frames = serce_arena_alloc(&frame_a, sizeof(float) * (size_t)F * DEC);
+    if (!lat || (m->mel.present && (!mel || !frames)) || (!m->wavehax.present && !o)) goto done;
     for (int t = 0, f = 0; t < T; t++)
         for (int r = 0; r < durs[t]; r++, f++) memcpy(lat + (size_t)f * DEC, tok_in + (size_t)t * DEC, sizeof(float) * DEC);
-    if (m->mel.present && !(frames = malloc(sizeof(float) * F * DEC))) goto done;
-    if (frames) memcpy(frames, lat, sizeof(float) * F * DEC); /* the decoder's input, which it overwrites */
+    if (!dbg) {
+        fftwf_free(tok_raw), tok_raw = NULL;
+        x = NULL, durs = NULL;
+    }
+    if (frames) memcpy(frames, lat, sizeof(float) * (size_t)F * DEC); /* the decoder's input, which it overwrites */
+
+    const size_t mark_after_io = serce_arena_mark(&frame_a);
+    s.h = serce_arena_alloc(&frame_a, sizeof(float) * (size_t)F * GEN);
+    s.qkv = serce_arena_alloc(&frame_a, sizeof(float) * (size_t)F * 3 * DEC);
+    s.att = serce_arena_alloc(&frame_a, sizeof(float) * (size_t)F * DEC);
+    s.big = NULL;
+    s.tmp = serce_arena_alloc(&frame_a, sizeof(float) * (size_t)F * GEN);
+    s.scores = serce_arena_alloc(&frame_a, sizeof(float) * (size_t)F);
+    s.att_work = NULL;
+    if (!s.h || !s.qkv || !s.att || !s.tmp || !s.scores) goto done;
     for (int l = 0; l < LOOPS; l++) dec_loop(m, l, spk_bn, lat, F, &s);
 
     const int n = (F - 1) * SERCE_HOP;
     if (!(wav = malloc(sizeof(float) * (n > 0 ? n : 1)))) goto done;
     if (m->mel.present) {
-        mel = malloc(sizeof(float) * F * MEL);
-        if (!mel || mel_flow_sample(&m->mel, lat, frames, spk_bn, spk + SERCE_SPK_DIM, n_ref, F, rng, mel)) goto done;
         if (m->wavehax.present) {
-            if (wavehax_run(&m->wavehax, mel, F, rng, wav)) goto done;
+            serce_arena_reset(&frame_a, mark_after_io);
+            if (mel_flow_sample_arena(&m->mel, lat, frames, spk_bn, spk + SERCE_SPK_DIM, n_ref, F, rng, mel, &frame_a)) goto done;
+            serce_arena_reset(&frame_a, mark_after_mel);
+            if (wavehax_run_arena(&m->wavehax, mel, F, rng, wav, &frame_a)) goto done;
         } else {
-            src = malloc(sizeof(float) * ((size_t)F * SERCE_HOP + N_FFT));
+            src = serce_arena_alloc(&frame_a, sizeof(float) * ((size_t)F * SERCE_HOP + N_FFT));
             if (!src) goto done;
+            if (mel_flow_sample_arena(&m->mel, lat, frames, spk_bn, spk + SERCE_SPK_DIM, n_ref, F, rng, mel, &frame_a)) goto done;
             linear(&m->mel_to_latent[0], mel, F, s.att);
             gelu_all(s.att, (size_t)F * DEC);
             linear(&m->mel_to_latent[1], s.att, F, frames); /* what a recording's mels would give the vocoder */
             vocoder_head(m, frames, spk_bn, F, o, &s);
             for (int t = 0; t < F; t++) s.scores[t] = frame_f0(o + (size_t)t * VOC_OUT);
             harmonic_source(s.scores, F, src);
-            if (refiner_run(&m->refiner, s.tmp, o, src, N_FFT, F, rng, wav)) goto done;
+            if (refiner_run_arena(&m->refiner, s.tmp, o, src, N_FFT, F, rng, wav, &frame_a)) goto done;
         }
     } else {
         vocoder_head(m, lat, spk_bn, F, o, &s);
-        if (serce_vocode(m, o, F, rng, wav)) goto done;
+        serce_arena_reset(&frame_a, mark_after_io);
+        if (serce_vocode_arena(m, o, F, rng, wav, &frame_a)) goto done;
     }
     *wav_out = wav, *n_out = n, wav = NULL, rc = 0;
     if (dbg) {
@@ -1712,12 +2473,16 @@ int serce_synth(const serce_model *m, const int *tokens, int T, const float *spk
         dbg->mel = mel, mel = NULL;
     }
 done:
-    free(x), free(pred), free(durs), free(tok_in), free(lat), free(o), free(wav), free(pitch);
-    free(center), free(near);
-    free(original_durs);
-    free(log_dur), free(z), free(mel), free(src), free(frames);
-    free(s.h), free(s.qkv), free(s.att), free(s.big), free(s.tmp), free(s.scores);
+    if (dbg) free(x), free(durs), free(lat), free(o), free(mel);
+    free(wav);
+    fftwf_free(tok_raw);
+    fftwf_free(own_frame_raw);
     return rc;
+}
+
+int serce_synth(const serce_model *m, const int *tokens, int T, const float *spk, int n_ref, float dur_scale, uint64_t *rng,
+                float **wav_out, int *n_out, serce_debug *dbg) {
+    return serce_synth_reuse(m, tokens, T, spk, n_ref, dur_scale, rng, wav_out, n_out, dbg, NULL, NULL);
 }
 
 /* ---------------------------------------------------------------- learned text-norm tagger */

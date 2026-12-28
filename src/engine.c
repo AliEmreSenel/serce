@@ -222,7 +222,7 @@ int serce_speech_next(serce_speech *s, float **pcm, size_t *n) {
     int *ids = NULL, n_wav = 0;
     float *wav = NULL;
     const size_t n_ids = serce_encode(c->cp, c->len, &ids);
-    const int rc = n_ids ? serce_synth(s->model, ids, (int)n_ids, s->spk, s->n_ref, (float)(1.0 / s->speed), s->rng, &wav, &n_wav, NULL) : -1;
+    const int rc = n_ids ? serce_synth_reuse(s->model, ids, (int)n_ids, s->spk, s->n_ref, (float)(1.0 / s->speed), s->rng, &wav, &n_wav, NULL, &s->scratch, &s->scratch_cap) : -1;
     free(ids);
     if (rc) return -1;
     const size_t len = serce_tidy(wav, (size_t)n_wav);
@@ -238,6 +238,8 @@ int serce_speech_next(serce_speech *s, float **pcm, size_t *n) {
 }
 
 void serce_speech_end(serce_speech *s) {
+    serce_scratch_free(s->scratch);
+    s->scratch = NULL, s->scratch_cap = 0;
     serce_chunks_free(s->chunks, s->n_chunks);
     s->chunks = NULL, s->n_chunks = 0;
 }

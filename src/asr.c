@@ -385,7 +385,7 @@ static void looped_step(const looped_t *b, int l, int heads, float *x, int lengt
     linear(&b->qkv[l], s->h, T, s->qkv);
     const int w = past ? window_push(past->qkv, s->qkv, length, PRED_WINDOW, 3 * dim) : T;
     rope_qk(s->qkv, w, 3 * dim, dim, heads);
-    attention(s->qkv, w, dim, heads, past ? PRED_WINDOW - 1 : WINDOW_HALF, past ? 0 : WINDOW_HALF, s->att, s->scores);
+    attention(s->qkv, w, dim, heads, past ? PRED_WINDOW - 1 : WINDOW_HALF, past ? 0 : WINDOW_HALF, s->att, s->scores, NULL);
     linear(&b->proj[l], s->att + (w - T) * dim, T, s->tmp);
     add(x, s->tmp, n);
 
@@ -398,10 +398,7 @@ static void looped_step(const looped_t *b, int l, int heads, float *x, int lengt
     add(x, s->tmp, n);
 
     layer_norm(&b->norm2, x, T, s->h);
-    linear(&b->fc1[l], s->h, T, s->big);
-    gelu_all(s->big, (size_t)T * 4 * dim);
-    linear(&b->fc2[l], s->big, T, s->tmp);
-    add(x, s->tmp, n);
+    serce_ffn_gelu_gated(&b->fc1[l], &b->fc2[l], s->h, x, NULL, 0.0f, NULL, NULL, T, x);
 }
 
 /* ASR.forward: x (T x D, the front end's output) -> normalized encoder output in place. */
@@ -612,37 +609,72 @@ char *serce_asr_recognize(const serce_asr *a, const float *pcm, size_t n, serce_
     int wb = 4 * wd;
     if (a->ffn > wb) wb = a->ffn;
     if (a->vocab > wb) wb = a->vocab;
-    float *feats = malloc(sizeof(float) * (size_t)F * N_MELS), *s1 = malloc(sizeof(float) * (size_t)T * 40 * SUB);
-    float *s2 = malloc(sizeof(float) * (size_t)T * SUB * 20), *x = malloc(sizeof(float) * (size_t)T * a->d);
     const size_t rows = T > PRED_WINDOW ? (size_t)T : PRED_WINDOW;
-    scratch_t s = {malloc(sizeof(float) * rows * wd), malloc(sizeof(float) * rows * 3 * wd), malloc(sizeof(float) * rows * wd),
-                   malloc(sizeof(float) * rows * wb), malloc(sizeof(float) * rows * wd), malloc(sizeof(float) * rows)};
+    const size_t fe_bytes = (dbg ? 0 : serce_align64(sizeof(float) * (size_t)F * N_MELS)) +
+                            serce_align64(sizeof(float) * (size_t)T * 40 * SUB) +
+                            serce_align64(sizeof(float) * (size_t)T * SUB * 20);
+    const size_t att_n = 4 * (size_t)T * (size_t)(a->d / a->heads) + (size_t)T * (size_t)T;
+    const size_t enc_bytes = serce_align64(sizeof(float) * rows * wd) +
+                             serce_align64(sizeof(float) * rows * 3 * wd) +
+                             serce_align64(sizeof(float) * rows * wd) +
+                             serce_align64(sizeof(float) * rows * wb) +
+                             serce_align64(sizeof(float) * rows * wd) +
+                             serce_align64(sizeof(float) * rows) +
+                             serce_align64(sizeof(float) * att_n);
+    const size_t pers_bytes = dbg ? 0 : serce_align64(sizeof(float) * (size_t)T * a->d);
+    const size_t arena_cap = pers_bytes + (fe_bytes > enc_bytes ? fe_bytes : enc_bytes);
+    void *arena_raw = fftwf_malloc(arena_cap + 64);
+    serce_arena_t arena = {
+        .base = arena_raw ? (unsigned char *)(((uintptr_t)arena_raw + 63u) & ~(uintptr_t)63u) : NULL,
+        .used = 0,
+        .cap = arena_cap,
+    };
+    float *x = dbg ? malloc(sizeof(float) * (size_t)T * a->d)
+                   : serce_arena_alloc(&arena, sizeof(float) * (size_t)T * a->d);
+    const size_t work_mark = serce_arena_mark(&arena);
+    float *feats = dbg ? malloc(sizeof(float) * (size_t)F * N_MELS)
+                       : serce_arena_alloc(&arena, sizeof(float) * (size_t)F * N_MELS);
+    float *s1 = serce_arena_alloc(&arena, sizeof(float) * (size_t)T * 40 * SUB);
+    float *s2 = serce_arena_alloc(&arena, sizeof(float) * (size_t)T * SUB * 20);
     str_t text = {0}, ctc = {0};
-    int ok = feats && s1 && s2 && x && s.h && s.qkv && s.att && s.big && s.tmp && s.scores && !str_add(&text, "") &&
-             features(a, pcm, n, F, feats) == 0;
+    int ok = arena_raw && feats && x && s1 && s2 && !str_add(&text, "") && features(a, pcm, n, F, feats) == 0;
     if (ok) {
         front_end(a, feats, F, T, s1, s2, x);
-        encoder(a, x, T, &s);
-        if (first < n) ok = transducer(a, x, T, &s, &text) == 0;
-    }
-    if (ok && dbg) {
-        linear(&a->out, x, T, s.big); /* CTC best path: merge repeats, drop blanks */
-        ok = !str_add(&ctc, "");
-        for (int t = 0, prev = 0; ok && first < n && t < T; t++) {
-            const int id = argmax(s.big + (size_t)t * a->vocab, a->vocab);
-            if (id != prev && id != 0) {
-                const char *piece = a->pieces[id];
-                if (a->bpe_buf && ctc.len == 0 && piece[0] == ' ') piece++;
-                ok = !str_add(&ctc, piece);
-            }
-            prev = id;
+        serce_arena_reset(&arena, work_mark);
+        scratch_t s = {
+            serce_arena_alloc(&arena, sizeof(float) * rows * wd),
+            serce_arena_alloc(&arena, sizeof(float) * rows * 3 * wd),
+            serce_arena_alloc(&arena, sizeof(float) * rows * wd),
+            serce_arena_alloc(&arena, sizeof(float) * rows * wb),
+            serce_arena_alloc(&arena, sizeof(float) * rows * wd),
+            serce_arena_alloc(&arena, sizeof(float) * rows),
+            serce_arena_alloc(&arena, sizeof(float) * att_n),
+        };
+        ok = s.h && s.qkv && s.att && s.big && s.tmp && s.scores && s.att_work;
+        if (ok) {
+            encoder(a, x, T, &s);
+            if (first < n) ok = transducer(a, x, T, &s, &text) == 0;
         }
-        dbg->feats = feats, dbg->frames = F, feats = NULL;
-        dbg->enc = x, dbg->enc_frames = T, x = NULL;
-        dbg->ctc = ctc.s, ctc.s = NULL;
+        if (ok && dbg) {
+            linear(&a->out, x, T, s.big); /* CTC best path: merge repeats, drop blanks */
+            ok = !str_add(&ctc, "");
+            for (int t = 0, prev = 0; ok && first < n && t < T; t++) {
+                const int id = argmax(s.big + (size_t)t * a->vocab, a->vocab);
+                if (id != prev && id != 0) {
+                    const char *piece = a->pieces[id];
+                    if (a->bpe_buf && ctc.len == 0 && piece[0] == ' ') piece++;
+                    ok = !str_add(&ctc, piece);
+                }
+                prev = id;
+            }
+            dbg->feats = feats, dbg->frames = F, feats = NULL;
+            dbg->enc = x, dbg->enc_frames = T, x = NULL;
+            dbg->ctc = ctc.s, ctc.s = NULL;
+        }
     }
-    free(feats), free(s1), free(s2), free(x), free(ctc.s);
-    free(s.h), free(s.qkv), free(s.att), free(s.big), free(s.tmp), free(s.scores);
+    if (dbg) free(feats), free(x);
+    free(ctc.s);
+    fftwf_free(arena_raw);
     if (!ok) return free(text.s), NULL;
     return text.s;
 }

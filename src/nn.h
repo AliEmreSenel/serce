@@ -35,6 +35,23 @@ typedef struct {
     dwconv_t dw;
 } enc_block_t;
 
+/* ---------------------------------------------------------------- reusable scratch arena */
+
+typedef struct { unsigned char *base; size_t used, cap; } serce_arena_t;
+
+static inline size_t serce_align64(size_t n) { return (n + 63u) & ~(size_t)63u; }
+
+static inline void *serce_arena_alloc(serce_arena_t *a, size_t nbytes) {
+    const size_t sz = serce_align64(nbytes);
+    if (!a || !a->base || a->used + sz > a->cap) return NULL;
+    void *p = a->base + a->used;
+    a->used += sz;
+    return p;
+}
+
+static inline size_t serce_arena_mark(const serce_arena_t *a) { return a->used; }
+static inline void serce_arena_reset(serce_arena_t *a, size_t mark) { a->used = mark; }
+
 /* ---------------------------------------------------------------- weight file */
 
 typedef struct {
@@ -350,8 +367,8 @@ void serce_mul_panel_4x4_vfpvec(const float *restrict xp, const float *restrict 
 void serce_dwconv_row_vfpvec(const float *b, const float *w, const float *x, int K, int C, int x_stride_bytes, float *y);
 void serce_norm_vfpvec(const float *x, int T, int dim, const float *g, const float *b, float *y);
 void serce_attn_av_vfpvec(const float *p, const float *v, int v_stride_bytes, int n, int hd, float *out);
-void serce_dw7_strip2_vfpvec(const float *w_s0, const float *x_base, int s_cnt, int pair_cnt, int ch_bytes,
-                             int row_bytes, float *d_base);
+void serce_dw7_strip2_vfpvec(const float *w_s0, const float *const *x_rows, int x_off_bytes, int s_cnt, int pair_cnt,
+                             int ch_bytes, float *d_base);
 void serce_frame_norm_vfpvec(float *x, int F, int ch, const float *g, const float *b);
 void serce_add_gated_vfpvec(float *y, const float *x, const float *d, const float *g, int F, int ch);
 void serce_gelu_vfpvec(float *x, size_t n);
@@ -1271,6 +1288,21 @@ static inline void gelu_fast(float *x, size_t n) {
     const float32x4_t c3 = vdupq_n_f32(-1.146942843e-03f), c2 = vdupq_n_f32(-3.167298064e-02f);
     const float32x4_t c1 = vdupq_n_f32(-9.151717275e-02f), c0 = vdupq_n_f32(9.170081019e-01f);
     size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const float32x4_t x0 = vld1q_f32(x + i), x1 = vld1q_f32(x + i + 4);
+        const float32x4_t t0 = vminq_f32(vabsq_f32(x0), vc), t1 = vminq_f32(vabsq_f32(x1), vc);
+        const float32x4_t r0 = vmaxq_f32(x0, vz), r1 = vmaxq_f32(x1, vz);
+        float32x4_t q0 = vmlaq_f32(c4, c5, t0), q1 = vmlaq_f32(c4, c5, t1);
+        q0 = vmlaq_f32(c3, q0, t0); q1 = vmlaq_f32(c3, q1, t1);
+        q0 = vmlaq_f32(c2, q0, t0); q1 = vmlaq_f32(c2, q1, t1);
+        q0 = vmlaq_f32(c1, q0, t0); q1 = vmlaq_f32(c1, q1, t1);
+        q0 = vmlaq_f32(c0, q0, t0); q1 = vmlaq_f32(c0, q1, t1);
+        q0 = vmulq_f32(q0, q0); q1 = vmulq_f32(q1, q1);
+        q0 = vmulq_f32(q0, q0); q1 = vmulq_f32(q1, q1);
+        q0 = vmulq_f32(q0, q0); q1 = vmulq_f32(q1, q1);
+        vst1q_f32(x + i, vmlsq_f32(r0, q0, t0));
+        vst1q_f32(x + i + 4, vmlsq_f32(r1, q1, t1));
+    }
     for (; i + 4 <= n; i += 4) {
         const float32x4_t xi = vld1q_f32(x + i);
         const float32x4_t t = vminq_f32(vabsq_f32(xi), vc);
@@ -1284,6 +1316,136 @@ static inline void gelu_fast(float *x, size_t n) {
         q = vmulq_f32(q, q);
         q = vmulq_f32(q, q);
         vst1q_f32(x + i, vmlsq_f32(relu, q, t));
+    }
+    for (; i < n; i++) {
+        const float xi = x[i], a = fabsf(xi);
+        const float t = a < C ? a : C;
+        const float relu = xi > 0.0f ? xi : 0.0f;
+        float q = -1.926894765e-04f * t + 1.953326166e-03f;
+        q = q * t + -1.146942843e-03f;
+        q = q * t + -3.167298064e-02f;
+        q = q * t + -9.151717275e-02f;
+        q = q * t + 9.170081019e-01f;
+        q *= q;
+        q *= q;
+        q *= q;
+        x[i] = relu - q * t;
+    }
+#elif defined(__AVX2__)
+    const __m256 vc = _mm256_set1_ps(C), vz = _mm256_setzero_ps();
+    const __m256 vabs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    const __m256 c5 = _mm256_set1_ps(-1.926894765e-04f), c4 = _mm256_set1_ps(1.953326166e-03f);
+    const __m256 c3 = _mm256_set1_ps(-1.146942843e-03f), c2 = _mm256_set1_ps(-3.167298064e-02f);
+    const __m256 c1 = _mm256_set1_ps(-9.151717275e-02f), c0 = _mm256_set1_ps(9.170081019e-01f);
+    size_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m256 x0 = _mm256_loadu_ps(x + i), x1 = _mm256_loadu_ps(x + i + 8);
+        const __m256 x2 = _mm256_loadu_ps(x + i + 16), x3 = _mm256_loadu_ps(x + i + 24);
+        const __m256 t0 = _mm256_min_ps(_mm256_and_ps(x0, vabs), vc);
+        const __m256 t1 = _mm256_min_ps(_mm256_and_ps(x1, vabs), vc);
+        const __m256 t2 = _mm256_min_ps(_mm256_and_ps(x2, vabs), vc);
+        const __m256 t3 = _mm256_min_ps(_mm256_and_ps(x3, vabs), vc);
+        const __m256 r0 = _mm256_max_ps(x0, vz), r1 = _mm256_max_ps(x1, vz);
+        const __m256 r2 = _mm256_max_ps(x2, vz), r3 = _mm256_max_ps(x3, vz);
+        __m256 q0 = _mm256_fmadd_ps(c5, t0, c4), q1 = _mm256_fmadd_ps(c5, t1, c4);
+        __m256 q2 = _mm256_fmadd_ps(c5, t2, c4), q3 = _mm256_fmadd_ps(c5, t3, c4);
+        q0 = _mm256_fmadd_ps(q0, t0, c3); q1 = _mm256_fmadd_ps(q1, t1, c3);
+        q2 = _mm256_fmadd_ps(q2, t2, c3); q3 = _mm256_fmadd_ps(q3, t3, c3);
+        q0 = _mm256_fmadd_ps(q0, t0, c2); q1 = _mm256_fmadd_ps(q1, t1, c2);
+        q2 = _mm256_fmadd_ps(q2, t2, c2); q3 = _mm256_fmadd_ps(q3, t3, c2);
+        q0 = _mm256_fmadd_ps(q0, t0, c1); q1 = _mm256_fmadd_ps(q1, t1, c1);
+        q2 = _mm256_fmadd_ps(q2, t2, c1); q3 = _mm256_fmadd_ps(q3, t3, c1);
+        q0 = _mm256_fmadd_ps(q0, t0, c0); q1 = _mm256_fmadd_ps(q1, t1, c0);
+        q2 = _mm256_fmadd_ps(q2, t2, c0); q3 = _mm256_fmadd_ps(q3, t3, c0);
+        q0 = _mm256_mul_ps(q0, q0); q1 = _mm256_mul_ps(q1, q1);
+        q2 = _mm256_mul_ps(q2, q2); q3 = _mm256_mul_ps(q3, q3);
+        q0 = _mm256_mul_ps(q0, q0); q1 = _mm256_mul_ps(q1, q1);
+        q2 = _mm256_mul_ps(q2, q2); q3 = _mm256_mul_ps(q3, q3);
+        q0 = _mm256_mul_ps(q0, q0); q1 = _mm256_mul_ps(q1, q1);
+        q2 = _mm256_mul_ps(q2, q2); q3 = _mm256_mul_ps(q3, q3);
+        _mm256_storeu_ps(x + i, _mm256_fnmadd_ps(q0, t0, r0));
+        _mm256_storeu_ps(x + i + 8, _mm256_fnmadd_ps(q1, t1, r1));
+        _mm256_storeu_ps(x + i + 16, _mm256_fnmadd_ps(q2, t2, r2));
+        _mm256_storeu_ps(x + i + 24, _mm256_fnmadd_ps(q3, t3, r3));
+    }
+    for (; i + 8 <= n; i += 8) {
+        const __m256 x0 = _mm256_loadu_ps(x + i);
+        const __m256 t0 = _mm256_min_ps(_mm256_and_ps(x0, vabs), vc);
+        const __m256 r0 = _mm256_max_ps(x0, vz);
+        __m256 q0 = _mm256_fmadd_ps(c5, t0, c4);
+        q0 = _mm256_fmadd_ps(q0, t0, c3);
+        q0 = _mm256_fmadd_ps(q0, t0, c2);
+        q0 = _mm256_fmadd_ps(q0, t0, c1);
+        q0 = _mm256_fmadd_ps(q0, t0, c0);
+        q0 = _mm256_mul_ps(q0, q0);
+        q0 = _mm256_mul_ps(q0, q0);
+        q0 = _mm256_mul_ps(q0, q0);
+        _mm256_storeu_ps(x + i, _mm256_fnmadd_ps(q0, t0, r0));
+    }
+    for (; i < n; i++) {
+        const float xi = x[i], a = fabsf(xi);
+        const float t = a < C ? a : C;
+        const float relu = xi > 0.0f ? xi : 0.0f;
+        float q = -1.926894765e-04f * t + 1.953326166e-03f;
+        q = q * t + -1.146942843e-03f;
+        q = q * t + -3.167298064e-02f;
+        q = q * t + -9.151717275e-02f;
+        q = q * t + 9.170081019e-01f;
+        q *= q;
+        q *= q;
+        q *= q;
+        x[i] = relu - q * t;
+    }
+#elif defined(__SSE2__)
+    const __m128 vc = _mm_set1_ps(C), vz = _mm_setzero_ps();
+    const __m128 vabs = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+    const __m128 c5 = _mm_set1_ps(-1.926894765e-04f), c4 = _mm_set1_ps(1.953326166e-03f);
+    const __m128 c3 = _mm_set1_ps(-1.146942843e-03f), c2 = _mm_set1_ps(-3.167298064e-02f);
+    const __m128 c1 = _mm_set1_ps(-9.151717275e-02f), c0 = _mm_set1_ps(9.170081019e-01f);
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m128 x0 = _mm_loadu_ps(x + i), x1 = _mm_loadu_ps(x + i + 4);
+        const __m128 x2 = _mm_loadu_ps(x + i + 8), x3 = _mm_loadu_ps(x + i + 12);
+        const __m128 t0 = _mm_min_ps(_mm_and_ps(x0, vabs), vc);
+        const __m128 t1 = _mm_min_ps(_mm_and_ps(x1, vabs), vc);
+        const __m128 t2 = _mm_min_ps(_mm_and_ps(x2, vabs), vc);
+        const __m128 t3 = _mm_min_ps(_mm_and_ps(x3, vabs), vc);
+        const __m128 r0 = _mm_max_ps(x0, vz), r1 = _mm_max_ps(x1, vz);
+        const __m128 r2 = _mm_max_ps(x2, vz), r3 = _mm_max_ps(x3, vz);
+        __m128 q0 = _mm_add_ps(_mm_mul_ps(c5, t0), c4), q1 = _mm_add_ps(_mm_mul_ps(c5, t1), c4);
+        __m128 q2 = _mm_add_ps(_mm_mul_ps(c5, t2), c4), q3 = _mm_add_ps(_mm_mul_ps(c5, t3), c4);
+        q0 = _mm_add_ps(_mm_mul_ps(q0, t0), c3); q1 = _mm_add_ps(_mm_mul_ps(q1, t1), c3);
+        q2 = _mm_add_ps(_mm_mul_ps(q2, t2), c3); q3 = _mm_add_ps(_mm_mul_ps(q3, t3), c3);
+        q0 = _mm_add_ps(_mm_mul_ps(q0, t0), c2); q1 = _mm_add_ps(_mm_mul_ps(q1, t1), c2);
+        q2 = _mm_add_ps(_mm_mul_ps(q2, t2), c2); q3 = _mm_add_ps(_mm_mul_ps(q3, t3), c2);
+        q0 = _mm_add_ps(_mm_mul_ps(q0, t0), c1); q1 = _mm_add_ps(_mm_mul_ps(q1, t1), c1);
+        q2 = _mm_add_ps(_mm_mul_ps(q2, t2), c1); q3 = _mm_add_ps(_mm_mul_ps(q3, t3), c1);
+        q0 = _mm_add_ps(_mm_mul_ps(q0, t0), c0); q1 = _mm_add_ps(_mm_mul_ps(q1, t1), c0);
+        q2 = _mm_add_ps(_mm_mul_ps(q2, t2), c0); q3 = _mm_add_ps(_mm_mul_ps(q3, t3), c0);
+        q0 = _mm_mul_ps(q0, q0); q1 = _mm_mul_ps(q1, q1);
+        q2 = _mm_mul_ps(q2, q2); q3 = _mm_mul_ps(q3, q3);
+        q0 = _mm_mul_ps(q0, q0); q1 = _mm_mul_ps(q1, q1);
+        q2 = _mm_mul_ps(q2, q2); q3 = _mm_mul_ps(q3, q3);
+        q0 = _mm_mul_ps(q0, q0); q1 = _mm_mul_ps(q1, q1);
+        q2 = _mm_mul_ps(q2, q2); q3 = _mm_mul_ps(q3, q3);
+        _mm_storeu_ps(x + i, _mm_sub_ps(r0, _mm_mul_ps(q0, t0)));
+        _mm_storeu_ps(x + i + 4, _mm_sub_ps(r1, _mm_mul_ps(q1, t1)));
+        _mm_storeu_ps(x + i + 8, _mm_sub_ps(r2, _mm_mul_ps(q2, t2)));
+        _mm_storeu_ps(x + i + 12, _mm_sub_ps(r3, _mm_mul_ps(q3, t3)));
+    }
+    for (; i + 4 <= n; i += 4) {
+        const __m128 x0 = _mm_loadu_ps(x + i);
+        const __m128 t0 = _mm_min_ps(_mm_and_ps(x0, vabs), vc);
+        const __m128 r0 = _mm_max_ps(x0, vz);
+        __m128 q0 = _mm_add_ps(_mm_mul_ps(c5, t0), c4);
+        q0 = _mm_add_ps(_mm_mul_ps(q0, t0), c3);
+        q0 = _mm_add_ps(_mm_mul_ps(q0, t0), c2);
+        q0 = _mm_add_ps(_mm_mul_ps(q0, t0), c1);
+        q0 = _mm_add_ps(_mm_mul_ps(q0, t0), c0);
+        q0 = _mm_mul_ps(q0, q0);
+        q0 = _mm_mul_ps(q0, q0);
+        q0 = _mm_mul_ps(q0, q0);
+        _mm_storeu_ps(x + i, _mm_sub_ps(r0, _mm_mul_ps(q0, t0)));
     }
     for (; i < n; i++) {
         const float xi = x[i], a = fabsf(xi);
@@ -1729,13 +1891,14 @@ static inline void pack_v_panel(const float *vh, int stride, int T, int hd, floa
 }
 
 /* Multi-head attention over a fused (T, 3*dim) qkv: query i attends to keys i - back .. i + fwd (a negative bound is
- * unlimited). scores: T floats. */
-static inline void attention(const float *qkv, int T, int dim, int heads, int back, int fwd, float *out, float *scores) {
+ * unlimited). scores: T floats. work: optional 4*T*(dim/heads)+T*T float scratch (avoids malloc when back,fwd < 0). */
+static inline void attention(const float *qkv, int T, int dim, int heads, int back, int fwd, float *out, float *scores,
+                             float *work) {
     const int hd = dim / heads, stride = 3 * dim;
     const float scale = 1.0f / sqrtf((float)hd);
     if (back < 0 && fwd < 0 && T >= 4) {
         const size_t qkv_sz = (size_t)T * hd, s_sz = (size_t)T * T;
-        float *buf = malloc(sizeof(float) * (4 * qkv_sz + s_sz));
+        float *buf = work ? work : malloc(sizeof(float) * (4 * qkv_sz + s_sz));
         if (buf) {
             float *Qh = buf, *Kp = Qh + qkv_sz, *Vp = Kp + qkv_sz, *Oh = Vp + qkv_sz, *S = Oh + qkv_sz;
             for (int h = 0; h < heads; h++) {
@@ -1763,7 +1926,7 @@ static inline void attention(const float *qkv, int T, int dim, int heads, int ba
                 linear_packed_zero(Vp, T, 0, T, hd, S, T, Oh);
                 for (int i = 0; i < T; i++) memcpy(out + (size_t)i * dim + h * hd, Oh + (size_t)i * hd, sizeof(float) * hd);
             }
-            free(buf);
+            if (!work) free(buf);
             return;
         }
     }
@@ -1806,6 +1969,92 @@ static inline void attention(const float *qkv, int T, int dim, int heads, int ba
             for (; j <= hi; j++) {
                 const float p = scores[j], *v = qkv + (size_t)j * stride + 2 * dim + h * hd;
                 for (int d = 0; d < hd; d++) o[d] += p * v[d];
+            }
+#elif defined(SERCE_ARMV7_NEON)
+            int j = lo;
+            for (; j + 3 <= hi; j += 4) {
+                const float *k0 = qkv + (size_t)j * stride + dim + h * hd;
+                const float *k1 = k0 + stride, *k2 = k1 + stride, *k3 = k2 + stride;
+                float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0, s2 = s0, s3 = s0;
+                int d = 0;
+                for (; d + 4 <= hd; d += 4) {
+                    const float32x4_t qv = vld1q_f32(q + d);
+                    s0 = vmlaq_f32(s0, qv, vld1q_f32(k0 + d));
+                    s1 = vmlaq_f32(s1, qv, vld1q_f32(k1 + d));
+                    s2 = vmlaq_f32(s2, qv, vld1q_f32(k2 + d));
+                    s3 = vmlaq_f32(s3, qv, vld1q_f32(k3 + d));
+                }
+                const float32x2_t h0 = vadd_f32(vget_low_f32(s0), vget_high_f32(s0));
+                const float32x2_t h1 = vadd_f32(vget_low_f32(s1), vget_high_f32(s1));
+                const float32x2_t h2 = vadd_f32(vget_low_f32(s2), vget_high_f32(s2));
+                const float32x2_t h3 = vadd_f32(vget_low_f32(s3), vget_high_f32(s3));
+                float r0 = vget_lane_f32(vpadd_f32(h0, h0), 0);
+                float r1 = vget_lane_f32(vpadd_f32(h1, h1), 0);
+                float r2 = vget_lane_f32(vpadd_f32(h2, h2), 0);
+                float r3 = vget_lane_f32(vpadd_f32(h3, h3), 0);
+                for (; d < hd; d++) {
+                    const float qd = q[d];
+                    r0 += qd * k0[d], r1 += qd * k1[d], r2 += qd * k2[d], r3 += qd * k3[d];
+                }
+                scores[j] = r0 * scale, scores[j + 1] = r1 * scale, scores[j + 2] = r2 * scale, scores[j + 3] = r3 * scale;
+            }
+            for (; j <= hi; j++) {
+                const float *k = qkv + (size_t)j * stride + dim + h * hd;
+                float32x4_t s0 = vdupq_n_f32(0.0f);
+                int d = 0;
+                for (; d + 4 <= hd; d += 4) s0 = vmlaq_f32(s0, vld1q_f32(q + d), vld1q_f32(k + d));
+                const float32x2_t h0 = vadd_f32(vget_low_f32(s0), vget_high_f32(s0));
+                float r0 = vget_lane_f32(vpadd_f32(h0, h0), 0);
+                for (; d < hd; d++) r0 += q[d] * k[d];
+                scores[j] = r0 * scale;
+            }
+            const int len = hi - lo + 1;
+            const float best = max_f32(scores + lo, len);
+            for (int m = lo; m <= hi; m++) scores[m] = expf_neg_nn(scores[m] - best);
+            const float inv_sum = 1.0f / sum_f32(scores + lo, len);
+            for (int m = lo; m <= hi; m++) scores[m] *= inv_sum;
+            float *o = out + (size_t)i * dim + h * hd;
+            const float *v_base = qkv + (size_t)lo * stride + 2 * dim + h * hd;
+            const float *p_base = scores + lo;
+            int d = 0;
+            for (; d + 16 <= hd; d += 16) {
+                float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, a2 = a0, a3 = a0;
+                const float *vp = v_base + d;
+                for (int m = 0; m < len; m++, vp += stride) {
+                    const float32x2_t pm = vld1_dup_f32(p_base + m);
+                    a0 = vmlaq_lane_f32(a0, vld1q_f32(vp), pm, 0);
+                    a1 = vmlaq_lane_f32(a1, vld1q_f32(vp + 4), pm, 0);
+                    a2 = vmlaq_lane_f32(a2, vld1q_f32(vp + 8), pm, 0);
+                    a3 = vmlaq_lane_f32(a3, vld1q_f32(vp + 12), pm, 0);
+                }
+                vst1q_f32(o + d, a0);
+                vst1q_f32(o + d + 4, a1);
+                vst1q_f32(o + d + 8, a2);
+                vst1q_f32(o + d + 12, a3);
+            }
+            for (; d + 8 <= hd; d += 8) {
+                float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0;
+                const float *vp = v_base + d;
+                for (int m = 0; m < len; m++, vp += stride) {
+                    const float32x2_t pm = vld1_dup_f32(p_base + m);
+                    a0 = vmlaq_lane_f32(a0, vld1q_f32(vp), pm, 0);
+                    a1 = vmlaq_lane_f32(a1, vld1q_f32(vp + 4), pm, 0);
+                }
+                vst1q_f32(o + d, a0);
+                vst1q_f32(o + d + 4, a1);
+            }
+            for (; d + 4 <= hd; d += 4) {
+                float32x4_t a0 = vdupq_n_f32(0.0f);
+                const float *vp = v_base + d;
+                for (int m = 0; m < len; m++, vp += stride)
+                    a0 = vmlaq_lane_f32(a0, vld1q_f32(vp), vld1_dup_f32(p_base + m), 0);
+                vst1q_f32(o + d, a0);
+            }
+            for (; d < hd; d++) {
+                float a0 = 0.0f;
+                const float *vp = v_base + d;
+                for (int m = 0; m < len; m++, vp += stride) a0 += p_base[m] * *vp;
+                o[d] = a0;
             }
 #else
             int j = lo;
@@ -1909,16 +2158,140 @@ static inline void attention(const float *qkv, int T, int dim, int heads, int ba
 
 /* ---------------------------------------------------------------- network pieces */
 
-typedef struct { float *h, *qkv, *att, *big, *tmp, *scores; } scratch_t;
+typedef struct { float *h, *qkv, *att, *big, *tmp, *scores, *att_work; } scratch_t;
+
+/* L1D-tiled fused FFN: y[t] = res[t] + (gamma ? gamma : 1) * W2(gelu(W1(norm(x[t])))) for t in [0, T).
+ * If norm_g != NULL, applies (x[t,c] - norm_mean) * norm_g[c] + norm_b[c] on the fly without writing normalized x.
+ * y may alias res (and x when norm_g == NULL). */
+static inline void serce_ffn_gelu_gated(const linear_t *w1, const linear_t *w2, const float *x, const float *res,
+                                        const float *gamma, float norm_mean, const float *norm_g, const float *norm_b,
+                                        int T, float *y) {
+    if (T <= 0) return;
+    const int in1 = w1->in, mid = w1->out, out2 = w2->out;
+#if defined(__AVX2__)
+    if (w1->qtype && w2->qtype && in1 <= 512 && mid <= 640 && mid == w2->in && out2 <= 512) {
+        serce_ffn_gelu_gated_avx2(w1, w2, x, res, gamma, norm_mean, norm_g, norm_b, T, y);
+        return;
+    }
+#elif defined(__SSSE3__)
+    if (w1->qtype && w2->qtype && in1 <= 512 && mid <= 640 && mid == w2->in && out2 <= 512) {
+        serce_ffn_gelu_gated_ssse3(w1, w2, x, res, gamma, norm_mean, norm_g, norm_b, T, y);
+        return;
+    }
+#elif defined(__SSE2__)
+    if (w1->qtype && w2->qtype && in1 <= 512 && mid <= 640 && mid == w2->in && out2 <= 512) {
+        serce_ffn_gelu_gated_sse2(w1, w2, x, res, gamma, norm_mean, norm_g, norm_b, T, y);
+        return;
+    }
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    if (w1->qtype && w2->qtype && in1 <= 512 && mid <= 640 && mid == w2->in && out2 <= 512) {
+        serce_ffn_gelu_gated_sdot(w1, w2, x, res, gamma, norm_mean, norm_g, norm_b, T, y);
+        return;
+    }
+#elif defined(__aarch64__) || defined(SERCE_ARMV7_NEON)
+    if (w1->qtype && w2->qtype && in1 <= 512 && mid <= 640 && mid == w2->in && out2 <= 512) {
+        serce_ffn_gelu_gated_neon(w1, w2, x, res, gamma, norm_mean, norm_g, norm_b, T, y);
+        return;
+    }
+#elif SERCE_ARMV6_SMLAD
+    if (w1->qtype && w2->qtype && in1 <= 512 && mid <= 640 && mid == w2->in && out2 <= 512) {
+        serce_ffn_gelu_gated_armv6(w1, w2, x, res, gamma, norm_mean, norm_g, norm_b, T, y);
+        return;
+    }
+#endif
+    if (in1 <= 256 && mid <= 640 && out2 <= 256 && mid == w2->in) {
+#ifdef SERCE_SCALAR_KERNEL
+        const int R_BLK = mid <= 256 ? 12 : 9;
+#else
+        const int R_BLK = mid <= 256 ? 24 : (mid <= 448 ? 18 : 12);
+#endif
+        float tile_io[24 * 256], tile_mid[32 * 256];
+        for (int t0 = 0; t0 < T; t0 += R_BLK) {
+            const int rows = T - t0 < R_BLK ? T - t0 : R_BLK;
+            const float *xt = x + (size_t)t0 * in1;
+            const float *rt = res + (size_t)t0 * out2;
+            float *yt = y + (size_t)t0 * out2;
+            const float *in_ptr = xt;
+            if (norm_g) {
+#ifdef SERCE_SCALAR_KERNEL
+                for (int r = 0; r < rows; r++) {
+                    const float *xr = xt + (size_t)r * in1;
+                    float *ir = tile_io + (size_t)r * in1;
+                    for (int c = 0; c < in1; c++) ir[c] = (xr[c] - norm_mean) * norm_g[c] + norm_b[c];
+                }
+#elif defined(SERCE_ARMV7_NEON)
+                const float32x4_t vm = vdupq_n_f32(norm_mean);
+                for (int r = 0; r < rows; r++) {
+                    const float *xr = xt + (size_t)r * in1;
+                    float *ir = tile_io + (size_t)r * in1;
+                    int c = 0;
+                    for (; c + 4 <= in1; c += 4)
+                        vst1q_f32(ir + c, vmlaq_f32(vld1q_f32(norm_b + c), vsubq_f32(vld1q_f32(xr + c), vm), vld1q_f32(norm_g + c)));
+                    for (; c < in1; c++) ir[c] = (xr[c] - norm_mean) * norm_g[c] + norm_b[c];
+                }
+#else
+                serce_vec_t vm;
+                for (int k = 0; k < SERCE_VEC_W; k++) vm[k] = norm_mean;
+                for (int r = 0; r < rows; r++) {
+                    const float *xr = xt + (size_t)r * in1;
+                    float *ir = tile_io + (size_t)r * in1;
+                    int c = 0;
+                    for (; c + SERCE_VEC_W <= in1; c += SERCE_VEC_W)
+                        *(serce_vec_t *)(ir + c) = (*(const serce_vec_t *)(xr + c) - vm) * *(const serce_vec_t *)(norm_g + c) +
+                                                   *(const serce_vec_t *)(norm_b + c);
+                    for (; c < in1; c++) ir[c] = (xr[c] - norm_mean) * norm_g[c] + norm_b[c];
+                }
+#endif
+                in_ptr = tile_io;
+            }
+            linear(w1, in_ptr, rows, tile_mid);
+            gelu_fast(tile_mid, (size_t)rows * mid);
+            linear(w2, tile_mid, rows, tile_io);
+            if (gamma) {
+                add_gated_rows(yt, rt, tile_io, gamma, rows, out2);
+            } else {
+                const size_t cnt = (size_t)rows * out2;
+                if (yt == rt)
+                    add(yt, tile_io, cnt);
+                else
+                    for (size_t i = 0; i < cnt; i++) yt[i] = rt[i] + tile_io[i];
+            }
+        }
+        return;
+    }
+    /* Generic fallback for shapes exceeding stack tile bounds. */
+    float *buf = malloc(sizeof(float) * ((size_t)T * (mid + out2) + (norm_g ? (size_t)T * in1 : 0)));
+    if (!buf) return;
+    float *mb = buf, *ob = mb + (size_t)T * mid, *in_ptr = (float *)x;
+    if (norm_g) {
+        in_ptr = ob + (size_t)T * out2;
+        for (int t = 0; t < T; t++)
+            for (int c = 0; c < in1; c++)
+                in_ptr[(size_t)t * in1 + c] = (x[(size_t)t * in1 + c] - norm_mean) * norm_g[c] + norm_b[c];
+    }
+    linear(w1, in_ptr, T, mb);
+    gelu_fast(mb, (size_t)T * mid);
+    linear(w2, mb, T, ob);
+    if (gamma) {
+        add_gated_rows(y, res, ob, gamma, T, out2);
+    } else {
+        const size_t cnt = (size_t)T * out2;
+        if (y == res)
+            add(y, ob, cnt);
+        else
+            for (size_t i = 0; i < cnt; i++) y[i] = res[i] + ob[i];
+    }
+    free(buf);
+}
 
 /* main.py's ConformerLiteBlock (no padding mask: every frame is real): attention, GLU depthwise conv, FFN. */
 static inline void enc_block(const enc_block_t *b, float *x, int T, int heads, scratch_t *s) {
-    const int D = b->norm1.dim, H = b->ffn1.out;
+    const int D = b->norm1.dim;
     const size_t n = (size_t)T * D;
     layer_norm(&b->norm1, x, T, s->h);
     linear(&b->qkv, s->h, T, s->qkv);
     rope_qk(s->qkv, T, 3 * D, D, heads);
-    attention(s->qkv, T, D, heads, -1, -1, s->att, s->scores);
+    attention(s->qkv, T, D, heads, -1, -1, s->att, s->scores, s->att_work);
     linear(&b->proj, s->att, T, s->tmp);
     add(x, s->tmp, n);
 
@@ -1932,10 +2305,7 @@ static inline void enc_block(const enc_block_t *b, float *x, int T, int heads, s
     add(x, s->tmp, n);
 
     layer_norm(&b->norm2, x, T, s->h);
-    linear(&b->ffn1, s->h, T, s->big);
-    gelu_all(s->big, (size_t)T * H);
-    linear(&b->ffn2, s->big, T, s->tmp);
-    add(x, s->tmp, n);
+    serce_ffn_gelu_gated(&b->ffn1, &b->ffn2, s->h, x, NULL, 0.0f, NULL, NULL, T, x);
 }
 
 #endif

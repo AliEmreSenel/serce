@@ -36,6 +36,10 @@ typedef struct {
  * On success returns 0 and a malloc'd waveform in *wav (*n_out samples). Thread-safe: the model is read-only. */
 int serce_synth(const serce_model *m, const int *tokens, int n_tok, const float *spk, int n_ref, float dur_scale, uint64_t *rng,
                 float **wav, int *n_out, serce_debug *dbg);
+/* Same as serce_synth, reusing a caller-owned grow-only scratch buffer across calls (free with serce_scratch_free). */
+int serce_synth_reuse(const serce_model *m, const int *tokens, int n_tok, const float *spk, int n_ref, float dur_scale,
+                      uint64_t *rng, float **wav, int *n_out, serce_debug *dbg, void **scratch, size_t *scratch_cap);
+void serce_scratch_free(void *scratch);
 
 /* The flow predictors sample each chunk's pitch, and in bilingual models its rhythm, at these temperatures: 0 = the
  * deterministic path; with rng NULL they are always deterministic. Defaults: pitch 1 (bilingual 0.75), rhythm 0.6. Set them
