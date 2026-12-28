@@ -3,6 +3,7 @@
 #ifndef SERCE_NN_H
 #define SERCE_NN_H
 
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -61,6 +62,7 @@ typedef struct {
     uint8_t dtype;
     uint32_t dims[4];
     size_t raw_bytes;
+    size_t file_off;
     unsigned char *raw;
     float *data;
 } entry_t;
@@ -68,6 +70,8 @@ typedef struct {
 typedef struct {
     entry_t *e;
     uint32_t n;
+    FILE *file;
+    char *names;
     void **owned;
     uint32_t n_owned, cap_owned;
     int quant_req, is_fast_tr;
@@ -104,19 +108,68 @@ static inline size_t entry_count(const entry_t *e) {
     return c;
 }
 
+static inline void loader_close(loader_t *L) {
+    if (!L) return;
+    if (L->file) {
+        fclose(L->file);
+        L->file = NULL;
+    }
+    free(L->names);
+    L->names = NULL;
+    free(L->e);
+    L->e = NULL;
+    L->n = 0;
+}
+
+static inline int serce_read_raw(loader_t *L, const entry_t *e, unsigned char **buf_out, int *must_free) {
+    if (!e || L->failed) return -1;
+    if (e->raw) {
+        *buf_out = e->raw;
+        *must_free = 0;
+        return 0;
+    }
+    if (!L->file || e->raw_bytes == 0 || e->file_off > (size_t)LONG_MAX) {
+        snprintf(L->err, L->errlen, "weight file is truncated or corrupt");
+        L->failed = 1;
+        return -1;
+    }
+    unsigned char *tmp = malloc(e->raw_bytes);
+    if (!tmp) {
+        snprintf(L->err, L->errlen, "out of memory");
+        L->failed = 1;
+        return -1;
+    }
+    if (fseek(L->file, (long)e->file_off, SEEK_SET) != 0 || fread(tmp, 1, e->raw_bytes, L->file) != e->raw_bytes) {
+        free(tmp);
+        snprintf(L->err, L->errlen, "weight file is truncated or corrupt");
+        L->failed = 1;
+        return -1;
+    }
+    *buf_out = tmp;
+    *must_free = 1;
+    return 0;
+}
+
 static inline float *entry_as_f32(loader_t *L, entry_t *e, const char *name) {
     if (!e || L->failed) return NULL;
     if (e->data) return e->data;
     if (e->dtype == SERCE_DT_FP16) {
         const size_t cnt = entry_count(e);
+        unsigned char *raw = NULL;
+        int free_raw = 0;
+        if (serce_read_raw(L, e, &raw, &free_raw) != 0) return NULL;
         float *buf = serce_owned_alloc(L, sizeof(float) * cnt);
-        if (!buf) return NULL;
-        const uint16_t *src = (const uint16_t *)e->raw;
+        if (!buf) {
+            if (free_raw) free(raw);
+            return NULL;
+        }
+        const uint16_t *src = (const uint16_t *)raw;
         for (size_t i = 0; i < cnt; i++) {
             uint16_t h;
             memcpy(&h, src + i, 2);
             buf[i] = serce_fp16_to_f32(h);
         }
+        if (free_raw) free(raw);
         e->data = buf;
         return buf;
     }
@@ -186,20 +239,25 @@ static inline void get_linear(loader_t *L, linear_t *l, const char *p, int in, i
         if (e->dtype == SERCE_DT_S8_COL || e->dtype == SERCE_DT_S6_COL) {
             const size_t cnt = (size_t)in * (size_t)out;
             const size_t data_bytes = e->dtype == SERCE_DT_S8_COL ? cnt : (cnt * 6 + 7) / 8;
-            int8_t *wq = malloc(cnt);
-            float *sw = malloc(sizeof(float) * (size_t)out);
-            if (!wq || !sw) {
-                free(wq);
-                free(sw);
-                snprintf(L->err, L->errlen, "out of memory");
-                L->failed = 1;
-            } else {
-                if (e->dtype == SERCE_DT_S8_COL) memcpy(wq, e->raw, cnt);
-                else serce_unpack_u6_to_s8(e->raw, cnt, wq);
-                memcpy(sw, e->raw + data_bytes, sizeof(float) * (size_t)out);
-                serce_pack_q_matrix(L, wq, sw, in, out, e->dtype, l);
-                free(wq);
-                free(sw);
+            unsigned char *raw = NULL;
+            int free_raw = 0;
+            if (serce_read_raw(L, e, &raw, &free_raw) == 0) {
+                int8_t *wq = malloc(cnt);
+                float *sw = malloc(sizeof(float) * (size_t)out);
+                if (!wq || !sw) {
+                    free(wq);
+                    free(sw);
+                    snprintf(L->err, L->errlen, "out of memory");
+                    L->failed = 1;
+                } else {
+                    if (e->dtype == SERCE_DT_S8_COL) memcpy(wq, raw, cnt);
+                    else serce_unpack_u6_to_s8(raw, cnt, wq);
+                    memcpy(sw, raw + data_bytes, sizeof(float) * (size_t)out);
+                    serce_pack_q_matrix(L, wq, sw, in, out, e->dtype, l);
+                    free(wq);
+                    free(sw);
+                }
+                if (free_raw) free(raw);
             }
         } else {
             float *w = entry_as_f32(L, e, n);
@@ -335,6 +393,148 @@ static inline int parse_entries(loader_t *L, unsigned char *buf, size_t len) {
     return 0;
 truncated:
     snprintf(L->err, L->errlen, "weight file is truncated or corrupt");
+    return -1;
+}
+
+static inline int serce_loader_open(loader_t *L, const char *path, unsigned char **data_out) {
+    *data_out = NULL;
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        snprintf(L->err, L->errlen, "cannot open %s", path);
+        L->failed = 1;
+        return -1;
+    }
+    long slen = -1;
+    if (fseek(f, 0, SEEK_END) == 0) slen = ftell(f);
+    if (slen < 12 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        snprintf(L->err, L->errlen, slen >= 0 ? "not a Serce weight file (bad magic)" : "cannot read %s", path);
+        L->failed = 1;
+        return -1;
+    }
+    const size_t len = (size_t)slen;
+    unsigned char hdr[12];
+    if (fread(hdr, 1, 12, f) != 12) {
+        fclose(f);
+        snprintf(L->err, L->errlen, "cannot read %s", path);
+        L->failed = 1;
+        return -1;
+    }
+    if (memcmp(hdr, "SERCEW02", 8) != 0) {
+        unsigned char *buf = malloc(len);
+        if (!buf || fseek(f, 0, SEEK_SET) != 0 || fread(buf, 1, len, f) != len) {
+            free(buf);
+            fclose(f);
+            snprintf(L->err, L->errlen, "cannot read %s", path);
+            L->failed = 1;
+            return -1;
+        }
+        fclose(f);
+        *data_out = buf;
+        if (parse_entries(L, buf, len) != 0) {
+            L->failed = 1;
+            return -1;
+        }
+        return 0;
+    }
+    memcpy(&L->n, hdr + 8, 4);
+    if (L->n == 0 || L->n > 100000 || !(L->e = calloc(L->n, sizeof *L->e))) {
+        fclose(f);
+        snprintf(L->err, L->errlen, "bad tensor count");
+        L->failed = 1;
+        return -1;
+    }
+    size_t pos = 12, name_total = 0, f32_total = 0;
+    for (uint32_t i = 0; i < L->n; i++) {
+        entry_t *e = &L->e[i];
+        unsigned char nb[2], meta[2], dbuf[16];
+        uint16_t nl;
+        if (len - pos < 2 || fseek(f, (long)pos, SEEK_SET) != 0 || fread(nb, 1, 2, f) != 2) goto bad;
+        memcpy(&nl, nb, 2);
+        pos += 2;
+        if (len - pos < (size_t)nl + 2) goto bad;
+        pos += nl;
+        if (fseek(f, (long)pos, SEEK_SET) != 0 || fread(meta, 1, 2, f) != 2) goto bad;
+        e->name_len = nl;
+        e->ndim = meta[0];
+        e->dtype = meta[1];
+        pos += 2;
+        if (e->ndim < 1 || e->ndim > 4 || e->dtype > SERCE_DT_S6_COL || len - pos < 4u * (size_t)e->ndim) goto bad;
+        if (fread(dbuf, 1, 4u * (size_t)e->ndim, f) != 4u * (size_t)e->ndim) goto bad;
+        size_t count = 1;
+        for (int d = 0; d < e->ndim; d++) {
+            memcpy(&e->dims[d], dbuf + 4 * d, 4);
+            if (e->dims[d] == 0 || e->dims[d] > SIZE_MAX / count) goto bad;
+            count *= e->dims[d];
+        }
+        pos += 4u * (size_t)e->ndim;
+        size_t pad = (4 - (pos & 3)) & 3;
+        if (pad > len - pos) goto bad;
+        pos += pad;
+        size_t raw_bytes = 0;
+        if (e->dtype == SERCE_DT_FP32) {
+            if (count > (len - pos) / 4) goto bad;
+            raw_bytes = count * 4;
+            if (raw_bytes > SIZE_MAX - f32_total) goto bad;
+            f32_total += raw_bytes;
+        } else if (e->dtype == SERCE_DT_FP16) {
+            if (count > (len - pos) / 2) goto bad;
+            raw_bytes = count * 2;
+        } else {
+            if (e->ndim < 2) goto bad;
+            const size_t out_dim = e->dims[e->ndim - 1];
+            const size_t data_bytes = e->dtype == SERCE_DT_S8_COL ? count : ((count > (SIZE_MAX - 7) / 6) ? SIZE_MAX : (count * 6 + 7) / 8);
+            if (data_bytes > len - pos || out_dim > (len - pos - data_bytes) / 4) goto bad;
+            raw_bytes = data_bytes + out_dim * 4;
+        }
+        if (nl > SIZE_MAX - name_total) goto bad;
+        name_total += nl;
+        e->file_off = pos;
+        e->raw_bytes = raw_bytes;
+        pos += raw_bytes;
+    }
+    L->names = malloc(name_total ? name_total : 1);
+    *data_out = malloc(f32_total ? f32_total : 1);
+    if (!L->names || !*data_out) {
+        free(*data_out);
+        *data_out = NULL;
+        fclose(f);
+        loader_close(L);
+        snprintf(L->err, L->errlen, "out of memory");
+        L->failed = 1;
+        return -1;
+    }
+    pos = 12;
+    size_t name_pos = 0, f32_pos = 0;
+    for (uint32_t i = 0; i < L->n; i++) {
+        entry_t *e = &L->e[i];
+        if (e->name_len > 0) {
+            if (fseek(f, (long)(pos + 2), SEEK_SET) != 0 || fread(L->names + name_pos, 1, e->name_len, f) != e->name_len)
+                goto bad_data;
+        }
+        e->name = L->names + name_pos;
+        name_pos += e->name_len;
+        if (e->dtype == SERCE_DT_FP32) {
+            if (e->raw_bytes > 0) {
+                if (fseek(f, (long)e->file_off, SEEK_SET) != 0 || fread(*data_out + f32_pos, 1, e->raw_bytes, f) != e->raw_bytes)
+                    goto bad_data;
+            }
+            e->raw = *data_out + f32_pos;
+            e->data = (float *)e->raw;
+            f32_pos += e->raw_bytes;
+        }
+        pos = e->file_off + e->raw_bytes;
+    }
+    L->file = f;
+    return 0;
+bad_data:
+    free(*data_out);
+    *data_out = NULL;
+bad:
+    fclose(f);
+    loader_close(L);
+    snprintf(L->err, L->errlen, "weight file is truncated or corrupt");
+    L->failed = 1;
     return -1;
 }
 

@@ -77,21 +77,10 @@ static void get_looped(loader_t *L, looped_t *b, const char *p, int dim, int loo
 }
 
 serce_asr *serce_asr_load(const char *path, char *err, size_t errlen) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return snprintf(err, errlen, "cannot open %s", path), NULL;
     serce_asr *a = calloc(1, sizeof *a);
+    if (!a) return snprintf(err, errlen, "out of memory"), NULL;
     loader_t L = {.err = err, .errlen = errlen};
-    long len = -1;
-    if (a && fseek(f, 0, SEEK_END) == 0) len = ftell(f);
-    if (len > 0 && fseek(f, 0, SEEK_SET) == 0 && (a->data = malloc((size_t)len)) &&
-        fread(a->data, 1, (size_t)len, f) == (size_t)len) {
-        L.failed = parse_entries(&L, a->data, (size_t)len) != 0;
-    } else {
-        snprintf(err, errlen, "cannot read %s", path);
-        L.failed = 1;
-    }
-    fclose(f);
-    if (!a) return NULL;
+    serce_loader_open(&L, path, &a->data);
     {
         const char *qe = getenv("SERCE_QUANT");
         L.quant_req = (qe && qe[0] == '1');
@@ -187,7 +176,7 @@ serce_asr *serce_asr_load(const char *path, char *err, size_t errlen) {
     get_linear(&L, &a->enc_proj, "tr.enc_proj", a->d, a->pred_dim);
     get_linear(&L, &a->pred_proj, "tr.pred_proj", a->pred_dim, a->pred_dim);
     get_linear(&L, &a->tr_out, "tr.out", a->pred_dim, a->vocab);
-    free(L.e);
+    loader_close(&L);
     a->owned = L.owned;
     a->n_owned = L.n_owned;
     if (L.failed) return serce_asr_free(a), NULL;

@@ -2561,6 +2561,31 @@ static inline void serce_ffn_gelu_gated_sdot(const linear_t *w1, const linear_t 
             const float32x4_t sw0 = vld1q_f32(w2->sw + o), sw1 = vld1q_f32(w2->sw + o + 4);
             int32_t acc[4][8];
             int t = 0;
+#if defined(SERCE_ARMV7_NEON)
+            const int groups = rows >> 2;
+            if (groups > 0 && cols == 8 && ((is_s6_2 && (mid & 7) == 0) || (!is_s6_2 && (mid & 1) == 0))) {
+                float sw_eff[8], b_eff[8];
+                const float *sw_p = w2->sw + o;
+                const float *b_p = w2->b ? w2->b + o : NULL;
+                if (gamma) {
+                    vst1q_f32(sw_eff, vmulq_f32(sw0, g0v));
+                    vst1q_f32(sw_eff + 4, vmulq_f32(sw1, g1v));
+                    sw_p = sw_eff;
+                    if (w2->b) {
+                        vst1q_f32(b_eff, vmulq_f32(b0v, g0v));
+                        vst1q_f32(b_eff + 4, vmulq_f32(b1v, g1v));
+                        b_p = b_eff;
+                    }
+                }
+                if (is_s6_2)
+                    serce_qgemm_s6_res_panel_neon(xq, mid, wp_base, mid >> 3, sx, sw_p, b_p,
+                                                  res_base + o, y_base + o, out2 * (int)sizeof(float), groups);
+                else
+                    serce_qgemm_s8_res_panel_neon(xq, mid, wp_base, mid >> 1, sx, sw_p, b_p,
+                                                  res_base + o, y_base + o, out2 * (int)sizeof(float), groups);
+                t = groups << 2;
+            } else
+#endif
             for (; t + 4 <= rows; t += 4) {
                 const int8_t *xr = xq + (size_t)t * k4_2 * 4, *wp = wp_base;
                 int32x4_t a00 = vdupq_n_s32(0), a01 = a00, a10 = a00, a11 = a00;
@@ -2611,6 +2636,15 @@ extern void serce_qgemm_s6_panel_neon(const int8_t *xq, int x_stride, const int8
 extern void serce_qgemm_s8_panel_neon(const int8_t *xq, int x_stride, const int8_t *wp, int k2,
                                       const float *sx, const float *sw, const float *bias,
                                       float *y, int y_stride_b, int groups);
+extern void serce_qgemm_s6_res_panel_neon(const int8_t *xq, int x_stride, const int8_t *wp, int k8,
+                                          const float *sx, const float *sw_eff, const float *b_eff,
+                                          const float *res, float *y, int y_stride_b, int groups);
+extern void serce_qgemm_s8_res_panel_neon(const int8_t *xq, int x_stride, const int8_t *wp, int k2,
+                                          const float *sx, const float *sw_eff, const float *b_eff,
+                                          const float *res, float *y, int y_stride_b, int groups);
+extern void serce_qgemm_s6_res_bf16_panel_neon(const int8_t *xq, int x_stride, const int8_t *wp, int k8,
+                                               const float *sx, const float *sw_eff, const float *b_eff,
+                                               const uint16_t *res, uint16_t *y, int y_stride_b, int groups);
 #endif
 static inline void serce_qx_norm_s8_neon(const float *x, int T, int in, float norm_mean, const float *norm_g,
                                          const float *norm_b, int8_t *xq, float *sx) {
@@ -2622,6 +2656,15 @@ static inline void serce_qx_norm_s8_neon(const float *x, int T, int in, float no
         int8_t *dst = xq + (size_t)t * in;
         float32x4_t vm = vdupq_n_f32(1e-12f);
         int i = 0;
+        for (; i + 8 <= in; i += 8) {
+            const float32x4_t v0 = vmlaq_f32(vld1q_f32(norm_b + i), vsubq_f32(vld1q_f32(xr + i), vmean),
+                                             vld1q_f32(norm_g + i));
+            const float32x4_t v1 = vmlaq_f32(vld1q_f32(norm_b + i + 4), vsubq_f32(vld1q_f32(xr + i + 4), vmean),
+                                             vld1q_f32(norm_g + i + 4));
+            vst1q_f32(tmp + i, v0);
+            vst1q_f32(tmp + i + 4, v1);
+            vm = vmaxq_f32(vm, vmaxq_f32(vabsq_f32(v0), vabsq_f32(v1)));
+        }
         for (; i + 4 <= in; i += 4) {
             const float32x4_t v = vmlaq_f32(vld1q_f32(norm_b + i), vsubq_f32(vld1q_f32(xr + i), vmean),
                                             vld1q_f32(norm_g + i));
@@ -2935,8 +2978,15 @@ static inline void serce_linear_q_neon(const linear_t *l, const float *x, int T,
             int t = 0;
 #if defined(SERCE_ARMV7_NEON)
             const int groups = rows >> 2;
-            if (groups > 0 && cols == 8 && !add_no_bias && ((is_s6 && (in & 7) == 0) || (!is_s6 && (in & 1) == 0))) {
-                if (is_s6)
+            if (groups > 0 && cols == 8 && ((is_s6 && (in & 7) == 0) || (!is_s6 && (in & 1) == 0))) {
+                if (add_no_bias) {
+                    if (is_s6)
+                        serce_qgemm_s6_res_panel_neon(xq, in, wp_base, in >> 3, sx, sw + o, NULL,
+                                                      y_base + o, y_base + o, out * (int)sizeof(float), groups);
+                    else
+                        serce_qgemm_s8_res_panel_neon(xq, in, wp_base, in >> 1, sx, sw + o, NULL,
+                                                      y_base + o, y_base + o, out * (int)sizeof(float), groups);
+                } else if (is_s6)
                     serce_qgemm_s6_panel_neon(xq, in, wp_base, in >> 3, sx, sw + o, bias ? bias + o : NULL,
                                               y_base + o, out * (int)sizeof(float), groups);
                 else
@@ -3012,7 +3062,7 @@ static inline void serce_ffn_gelu_gated_neon(const linear_t *w1, const linear_t 
     const int out2 = w2->out, out2_pad = w2->out_pad;
     const int is_s6_1 = w1->qtype == SERCE_DT_S6_COL;
     const int is_s6_2 = w2->qtype == SERCE_DT_S6_COL;
-    const int R_BLK = (mid <= 64 && in1 <= 256) ? 32 : ((mid <= 128 && in1 <= 256) ? 24 : (mid <= 256 ? 12 : 8));
+    const int R_BLK = (mid <= 64 && in1 <= 256) ? 32 : ((mid <= 192 && in1 <= 256) ? 24 : ((mid <= 256 && in1 <= 512) ? 16 : 8));
     const int mid_stride = (mid & 63) == 0 ? mid + 4 : mid;
     float tile_mid[5152];
     int8_t xq[8192];
@@ -3101,6 +3151,31 @@ static inline void serce_ffn_gelu_gated_neon(const linear_t *w1, const linear_t 
             const float32x4_t sw0 = vld1q_f32(w2->sw + o), sw1 = vld1q_f32(w2->sw + o + 4);
             int32_t acc[4][8];
             int t = 0;
+#if defined(SERCE_ARMV7_NEON)
+            const int groups = rows >> 2;
+            if (groups > 0 && cols == 8 && ((is_s6_2 && (mid & 7) == 0) || (!is_s6_2 && (mid & 1) == 0))) {
+                float sw_eff[8], b_eff[8];
+                const float *sw_p = w2->sw + o;
+                const float *b_p = w2->b ? w2->b + o : NULL;
+                if (gamma) {
+                    vst1q_f32(sw_eff, vmulq_f32(sw0, g0v));
+                    vst1q_f32(sw_eff + 4, vmulq_f32(sw1, g1v));
+                    sw_p = sw_eff;
+                    if (w2->b) {
+                        vst1q_f32(b_eff, vmulq_f32(b0v, g0v));
+                        vst1q_f32(b_eff + 4, vmulq_f32(b1v, g1v));
+                        b_p = b_eff;
+                    }
+                }
+                if (is_s6_2)
+                    serce_qgemm_s6_res_panel_neon(xq, mid, wp_base, mid >> 3, sx, sw_p, b_p,
+                                                  res_base + o, y_base + o, out2 * (int)sizeof(float), groups);
+                else
+                    serce_qgemm_s8_res_panel_neon(xq, mid, wp_base, mid >> 1, sx, sw_p, b_p,
+                                                  res_base + o, y_base + o, out2 * (int)sizeof(float), groups);
+                t = groups << 2;
+            } else
+#endif
             for (; t + 4 <= rows; t += 4) {
                 const int8_t *x0 = xq + (size_t)t * mid, *x1 = x0 + mid, *x2 = x1 + mid, *x3 = x2 + mid;
                 serce_qdot4x8_neon(x0, x1, x2, x3, wp_base, mid, is_s6_2, acc);
@@ -3123,6 +3198,213 @@ static inline void serce_ffn_gelu_gated_neon(const linear_t *w1, const linear_t 
         }
     }
 }
+
+#if defined(SERCE_ARMV7_NEON)
+static inline float serce_bf16_to_f32_scalar(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float f;
+    memcpy(&f, &u, sizeof f);
+    return f;
+}
+
+static inline uint16_t serce_f32_to_bf16_scalar(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof u);
+    return (uint16_t)((u + 0x8000u) >> 16);
+}
+
+static inline void serce_qx_norm_s8_bf16_neon(const uint16_t *x, int T, int in, float norm_mean, const float *norm_g,
+                                              const float *norm_b, int8_t *xq, float *sx) {
+    const float32x4_t vhalf = vdupq_n_f32(0.5f), vmhalf = vdupq_n_f32(-0.5f), vz = vdupq_n_f32(0.0f);
+    const float32x4_t vmean = vdupq_n_f32(norm_mean);
+    float tmp[512];
+    for (int t = 0; t < T; t++) {
+        const uint16_t *xr = x + (size_t)t * in;
+        int8_t *dst = xq + (size_t)t * in;
+        float32x4_t vm = vdupq_n_f32(1e-12f);
+        int i = 0;
+        for (; i + 8 <= in; i += 8) {
+            const uint16x8_t b = vld1q_u16(xr + i);
+            const float32x4_t x0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(b), 16));
+            const float32x4_t x1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(b), 16));
+            const float32x4_t v0 = vmlaq_f32(vld1q_f32(norm_b + i), vsubq_f32(x0, vmean), vld1q_f32(norm_g + i));
+            const float32x4_t v1 = vmlaq_f32(vld1q_f32(norm_b + i + 4), vsubq_f32(x1, vmean), vld1q_f32(norm_g + i + 4));
+            vst1q_f32(tmp + i, v0);
+            vst1q_f32(tmp + i + 4, v1);
+            vm = vmaxq_f32(vm, vmaxq_f32(vabsq_f32(v0), vabsq_f32(v1)));
+        }
+        const float32x2_t m2 = vmax_f32(vget_low_f32(vm), vget_high_f32(vm));
+        float amax = vget_lane_f32(vpmax_f32(m2, m2), 0);
+        for (; i < in; i++) {
+            const float v = (serce_bf16_to_f32_scalar(xr[i]) - norm_mean) * norm_g[i] + norm_b[i];
+            tmp[i] = v;
+            const float av = fabsf(v);
+            if (av > amax) amax = av;
+        }
+        sx[t] = amax / 127.0f;
+        const float inv = 127.0f / amax;
+        const float32x4_t vinv = vdupq_n_f32(inv);
+        i = 0;
+        for (; i + 8 <= in; i += 8) {
+            const float32x4_t f0 = vmulq_f32(vld1q_f32(tmp + i), vinv);
+            const float32x4_t f1 = vmulq_f32(vld1q_f32(tmp + i + 4), vinv);
+            const int32x4_t q0 = vcvtq_s32_f32(vaddq_f32(f0, vbslq_f32(vcltq_f32(f0, vz), vmhalf, vhalf)));
+            const int32x4_t q1 = vcvtq_s32_f32(vaddq_f32(f1, vbslq_f32(vcltq_f32(f1, vz), vmhalf, vhalf)));
+            vst1_s8(dst + i, vqmovn_s16(vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1))));
+        }
+        for (; i < in; i++) {
+            int q = (int)lrintf(tmp[i] * inv);
+            dst[i] = (int8_t)(q > 127 ? 127 : (q < -127 ? -127 : q));
+        }
+    }
+}
+
+static inline void serce_store_gated_bf16_neon(uint16_t *y, const uint16_t *res, int out, int o, int rows, int cols,
+                                               const int32_t acc[4][8], const float *sx, float32x4_t sw0, float32x4_t sw1,
+                                               float32x4_t b0v, float32x4_t b1v, float32x4_t g0v, float32x4_t g1v, int has_g) {
+    for (int r = 0; r < rows; r++) {
+        const float32x4_t vsx = vdupq_n_f32(sx[r]);
+        float32x4_t v0 = vmlaq_f32(b0v, vcvtq_f32_s32(vld1q_s32(acc[r])), vmulq_f32(vsx, sw0));
+        float32x4_t v1 = vmlaq_f32(b1v, vcvtq_f32_s32(vld1q_s32(acc[r] + 4)), vmulq_f32(vsx, sw1));
+        const uint16_t *rr = res + (size_t)r * out + o;
+        uint16_t *yr = y + (size_t)r * out + o;
+        if (cols == 8) {
+            const uint16x8_t rb = vld1q_u16(rr);
+            const float32x4_t r0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(rb), 16));
+            const float32x4_t r1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(rb), 16));
+            if (has_g) {
+                v0 = vmlaq_f32(r0, g0v, v0);
+                v1 = vmlaq_f32(r1, g1v, v1);
+            } else {
+                v0 = vaddq_f32(r0, v0);
+                v1 = vaddq_f32(r1, v1);
+            }
+            vst1q_u16(yr, vcombine_u16(vrshrn_n_u32(vreinterpretq_u32_f32(v0), 16),
+                                       vrshrn_n_u32(vreinterpretq_u32_f32(v1), 16)));
+        } else {
+            float tmp[8], gv[8];
+            vst1q_f32(tmp, v0); vst1q_f32(tmp + 4, v1);
+            if (has_g) {
+                vst1q_f32(gv, g0v); vst1q_f32(gv + 4, g1v);
+                for (int c = 0; c < cols; c++) yr[c] = serce_f32_to_bf16_scalar(serce_bf16_to_f32_scalar(rr[c]) + gv[c] * tmp[c]);
+            } else {
+                for (int c = 0; c < cols; c++) yr[c] = serce_f32_to_bf16_scalar(serce_bf16_to_f32_scalar(rr[c]) + tmp[c]);
+            }
+        }
+    }
+}
+
+static inline void serce_ffn_gelu_gated_bf16_neon(const linear_t *w1, const linear_t *w2, const uint16_t *x,
+                                                  const uint16_t *res, const float *gamma, float norm_mean,
+                                                  const float *norm_g, const float *norm_b, int T, uint16_t *y) {
+    const int in1 = w1->in, mid = w1->out, out1_pad = w1->out_pad;
+    const int out2 = w2->out, out2_pad = w2->out_pad;
+    const int R_BLK = (mid <= 64 && in1 <= 256) ? 32 : ((mid <= 192 && in1 <= 256) ? 24 : ((mid <= 256 && in1 <= 512) ? 16 : 8));
+    const int mid_stride = (mid & 63) == 0 ? mid + 4 : mid;
+    float tile_mid[5152];
+    int8_t xq[8192];
+    float sx[32], bias_z[8] = {0}, gamma_z[8] = {0};
+
+    for (int t0 = 0; t0 < T; t0 += R_BLK) {
+        const int rows = T - t0 < R_BLK ? T - t0 : R_BLK;
+        serce_qx_norm_s8_bf16_neon(x + (size_t)t0 * in1, rows, in1, norm_mean, norm_g, norm_b, xq, sx);
+        for (int o = 0; o < out1_pad; o += 8) {
+            const int cols = mid - o < 8 ? mid - o : 8;
+            const int8_t *wp_base = w1->qw + (size_t)o * in1;
+            int32_t acc[4][8];
+            int t = 0;
+            const int groups = rows >> 2;
+            if (groups > 0 && cols == 8 && (in1 & 7) == 0) {
+                serce_qgemm_s6_panel_neon(xq, in1, wp_base, in1 >> 3, sx, w1->sw + o, w1->b ? w1->b + o : NULL,
+                                          tile_mid + o, mid_stride * (int)sizeof(float), groups);
+                t = groups << 2;
+            }
+            if (t < rows) {
+                float32x4_t b0v = vdupq_n_f32(0.0f), b1v = b0v;
+                if (w1->b) {
+                    if (cols == 8) b0v = vld1q_f32(w1->b + o), b1v = vld1q_f32(w1->b + o + 4);
+                    else { memcpy(bias_z, w1->b + o, sizeof(float) * (size_t)cols); b0v = vld1q_f32(bias_z); b1v = vld1q_f32(bias_z + 4); }
+                }
+                const float32x4_t sw0 = vld1q_f32(w1->sw + o), sw1 = vld1q_f32(w1->sw + o + 4);
+                if (rows - t >= 2) {
+                    const int rem = rows - t;
+                    const int8_t *x0 = xq + (size_t)t * in1, *x1 = x0 + in1, *x2 = rem > 2 ? x1 + in1 : x0;
+                    serce_qdot4x8_neon(x0, x1, x2, x0, wp_base, in1, 1, acc);
+                    for (int r = 0; r < rem; r++) {
+                        const float32x4_t vsx = vdupq_n_f32(sx[t + r]);
+                        const float32x4_t v0 = vmlaq_f32(b0v, vcvtq_f32_s32(vld1q_s32(acc[r])), vmulq_f32(vsx, sw0));
+                        const float32x4_t v1 = vmlaq_f32(b1v, vcvtq_f32_s32(vld1q_s32(acc[r] + 4)), vmulq_f32(vsx, sw1));
+                        float *dst = tile_mid + (size_t)(t + r) * mid_stride + o;
+                        if (cols == 8) { vst1q_f32(dst, v0); vst1q_f32(dst + 4, v1); }
+                        else { float tmp[8]; vst1q_f32(tmp, v0); vst1q_f32(tmp + 4, v1); memcpy(dst, tmp, sizeof(float) * (size_t)cols); }
+                    }
+                    t = rows;
+                }
+                for (; t < rows; t++) {
+                    serce_qdot1x8_neon(xq + (size_t)t * in1, wp_base, in1, 1, acc[0]);
+                    const float32x4_t vsx = vdupq_n_f32(sx[t]);
+                    const float32x4_t v0 = vmlaq_f32(b0v, vcvtq_f32_s32(vld1q_s32(acc[0])), vmulq_f32(vsx, sw0));
+                    const float32x4_t v1 = vmlaq_f32(b1v, vcvtq_f32_s32(vld1q_s32(acc[0] + 4)), vmulq_f32(vsx, sw1));
+                    float *dst = tile_mid + (size_t)t * mid_stride + o;
+                    if (cols == 8) { vst1q_f32(dst, v0); vst1q_f32(dst + 4, v1); }
+                    else { float tmp[8]; vst1q_f32(tmp, v0); vst1q_f32(tmp + 4, v1); memcpy(dst, tmp, sizeof(float) * (size_t)cols); }
+                }
+            }
+        }
+        serce_gelu_qx_s8_neon(tile_mid, mid_stride, rows, mid, xq, sx);
+        const uint16_t *res_base = res + (size_t)t0 * out2;
+        uint16_t *y_base = y + (size_t)t0 * out2;
+        for (int o = 0; o < out2_pad; o += 8) {
+            const int cols = out2 - o < 8 ? out2 - o : 8;
+            const int8_t *wp_base = w2->qw + (size_t)o * mid;
+            float32x4_t b0v = vdupq_n_f32(0.0f), b1v = b0v, g0v = vdupq_n_f32(1.0f), g1v = g0v;
+            if (w2->b) {
+                if (cols == 8) b0v = vld1q_f32(w2->b + o), b1v = vld1q_f32(w2->b + o + 4);
+                else { memcpy(bias_z, w2->b + o, sizeof(float) * (size_t)cols); b0v = vld1q_f32(bias_z); b1v = vld1q_f32(bias_z + 4); }
+            }
+            if (gamma) {
+                if (cols == 8) g0v = vld1q_f32(gamma + o), g1v = vld1q_f32(gamma + o + 4);
+                else { memcpy(gamma_z, gamma + o, sizeof(float) * (size_t)cols); g0v = vld1q_f32(gamma_z); g1v = vld1q_f32(gamma_z + 4); }
+            }
+            const float32x4_t sw0 = vld1q_f32(w2->sw + o), sw1 = vld1q_f32(w2->sw + o + 4);
+            int32_t acc[4][8];
+            int t = 0;
+            const int groups = rows >> 2;
+            if (groups > 0 && cols == 8 && (mid & 7) == 0) {
+                float sw_eff[8], b_eff[8];
+                const float *sw_p = w2->sw + o;
+                const float *b_p = w2->b ? w2->b + o : NULL;
+                if (gamma) {
+                    vst1q_f32(sw_eff, vmulq_f32(sw0, g0v));
+                    vst1q_f32(sw_eff + 4, vmulq_f32(sw1, g1v));
+                    sw_p = sw_eff;
+                    if (w2->b) {
+                        vst1q_f32(b_eff, vmulq_f32(b0v, g0v));
+                        vst1q_f32(b_eff + 4, vmulq_f32(b1v, g1v));
+                        b_p = b_eff;
+                    }
+                }
+                serce_qgemm_s6_res_bf16_panel_neon(xq, mid, wp_base, mid >> 3, sx, sw_p, b_p,
+                                                   res_base + o, y_base + o, out2 * (int)sizeof(uint16_t), groups);
+                t = groups << 2;
+            }
+            if (rows - t >= 2) {
+                const int rem = rows - t;
+                const int8_t *x0 = xq + (size_t)t * mid, *x1 = x0 + mid, *x2 = rem > 2 ? x1 + mid : x0;
+                serce_qdot4x8_neon(x0, x1, x2, x0, wp_base, mid, 1, acc);
+                serce_store_gated_bf16_neon(y_base + (size_t)t * out2, res_base + (size_t)t * out2, out2, o, rem, cols,
+                                            acc, sx + t, sw0, sw1, b0v, b1v, g0v, g1v, gamma != NULL);
+                t = rows;
+            }
+            for (; t < rows; t++) {
+                serce_qdot1x8_neon(xq + (size_t)t * mid, wp_base, mid, 1, acc[0]);
+                serce_store_gated_bf16_neon(y_base + (size_t)t * out2, res_base + (size_t)t * out2, out2, o, 1, cols,
+                                            acc, sx + t, sw0, sw1, b0v, b1v, g0v, g1v, gamma != NULL);
+            }
+        }
+    }
+}
+#endif
 
 #elif SERCE_ARMV6_SMLAD
 static inline uint32_t serce_pack_s16x2(int q0, int q1) {
@@ -3286,16 +3568,14 @@ static inline void serce_ffn_gelu_gated_armv6(const linear_t *w1, const linear_t
             const float b1 = (w2->b && has_o1) ? w2->b[o + 1] : 0.0f;
             const float g0 = gamma ? gamma[o] : 1.0f;
             const float g1 = (gamma && has_o1) ? gamma[o + 1] : 1.0f;
+            const float swg0 = sw0 * g0, bg0 = b0 * g0;
+            const float swg1 = sw1 * g1, bg1 = b1 * g1;
             for (int r = 0; r < rows; r++) {
                 const float s_row = sx[r];
                 const float *rr = res + (size_t)(t0 + r) * out2 + o;
                 float *yr = y + (size_t)(t0 + r) * out2 + o;
-                const float v0 = b0 + (float)acc2[r * 2 + 0] * (s_row * sw0);
-                yr[0] = rr[0] + g0 * v0;
-                if (has_o1) {
-                    const float v1 = b1 + (float)acc2[r * 2 + 1] * (s_row * sw1);
-                    yr[1] = rr[1] + g1 * v1;
-                }
+                yr[0] = rr[0] + bg0 + (float)acc2[r * 2 + 0] * (s_row * swg0);
+                if (has_o1) yr[1] = rr[1] + bg1 + (float)acc2[r * 2 + 1] * (s_row * swg1);
             }
         }
     }

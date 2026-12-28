@@ -286,30 +286,35 @@ static void get_conv2(loader_t *L, conv2_t *c, const char *p, int kt, int kf, in
         if (e->dtype == SERCE_DT_S8_COL || e->dtype == SERCE_DT_S6_COL) {
             const size_t cnt = (size_t)row_in * (size_t)out;
             const size_t data_bytes = e->dtype == SERCE_DT_S8_COL ? cnt : (cnt * 6 + 7) / 8;
-            int8_t *wq = malloc(cnt);
-            float *sw = malloc(sizeof(float) * (size_t)out);
-            if (!wq || !sw) {
-                free(wq);
-                free(sw);
-                snprintf(L->err, L->errlen, "out of memory");
-                L->failed = 1;
-            } else {
-                if (e->dtype == SERCE_DT_S8_COL) memcpy(wq, e->raw, cnt);
-                else serce_unpack_u6_to_s8(e->raw, cnt, wq);
-                memcpy(sw, e->raw + data_bytes, sizeof(float) * (size_t)out);
-                if (is_low) {
-                    c->q_mode = 1;
-                    serce_pack_q_matrix(L, wq, sw, row_in, out, e->dtype, &c->q_low);
-                } else if (is_high) {
-                    c->q_mode = 2;
-                    for (int df = 0; df < kf; df++)
-                        serce_pack_q_matrix(L, wq + (size_t)df * in * out, sw, in, out, e->dtype, &c->q_tap[df]);
-                } else {
-                    snprintf(L->err, L->errlen, "tensor %s cannot be quantized", n);
+            unsigned char *raw = NULL;
+            int free_raw = 0;
+            if (serce_read_raw(L, e, &raw, &free_raw) == 0) {
+                int8_t *wq = malloc(cnt);
+                float *sw = malloc(sizeof(float) * (size_t)out);
+                if (!wq || !sw) {
+                    free(wq);
+                    free(sw);
+                    snprintf(L->err, L->errlen, "out of memory");
                     L->failed = 1;
+                } else {
+                    if (e->dtype == SERCE_DT_S8_COL) memcpy(wq, raw, cnt);
+                    else serce_unpack_u6_to_s8(raw, cnt, wq);
+                    memcpy(sw, raw + data_bytes, sizeof(float) * (size_t)out);
+                    if (is_low) {
+                        c->q_mode = 1;
+                        serce_pack_q_matrix(L, wq, sw, row_in, out, e->dtype, &c->q_low);
+                    } else if (is_high) {
+                        c->q_mode = 2;
+                        for (int df = 0; df < kf; df++)
+                            serce_pack_q_matrix(L, wq + (size_t)df * in * out, sw, in, out, e->dtype, &c->q_tap[df]);
+                    } else {
+                        snprintf(L->err, L->errlen, "tensor %s cannot be quantized", n);
+                        L->failed = 1;
+                    }
+                    free(wq);
+                    free(sw);
                 }
-                free(wq);
-                free(sw);
+                if (free_raw) free(raw);
             }
         } else {
             float *w = entry_as_f32(L, e, n);
@@ -1242,6 +1247,204 @@ static int ref_ring_step(ref_ring_st_t *st, const ref_block_t *b, const float *i
     return n_emit;
 }
 
+#if defined(SERCE_ARMV7_NEON)
+static inline void serce_f32_to_bf16_neon(const float *src, uint16_t *dst, size_t n) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const uint32x4_t v0 = vreinterpretq_u32_f32(vld1q_f32(src + i));
+        const uint32x4_t v1 = vreinterpretq_u32_f32(vld1q_f32(src + i + 4));
+        vst1q_u16(dst + i, vcombine_u16(vrshrn_n_u32(v0, 16), vrshrn_n_u32(v1, 16)));
+    }
+    for (; i < n; i++) dst[i] = serce_f32_to_bf16_scalar(src[i]);
+}
+
+static inline void serce_bf16_to_f32_neon(const uint16_t *src, float *dst, size_t n) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const uint16x8_t b = vld1q_u16(src + i);
+        vst1q_f32(dst + i, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(b), 16)));
+        vst1q_f32(dst + i + 4, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(b), 16)));
+    }
+    for (; i < n; i++) dst[i] = serce_bf16_to_f32_scalar(src[i]);
+}
+
+static inline __attribute__((always_inline)) void dw7_strip6_1f_bf16_neon(const uint16_t *restrict xp, int ch,
+                                                                          const float *restrict wp, float32x4_t a[6]) {
+    const float32x4_t w0 = vld1q_f32(wp + 0), w1 = vld1q_f32(wp + 4), w2 = vld1q_f32(wp + 8);
+    const float32x4_t w3 = vld1q_f32(wp + 12), w4 = vld1q_f32(wp + 16), w5 = vld1q_f32(wp + 20), w6 = vld1q_f32(wp + 24);
+    float32x4_t x;
+#define LD_BF16(off) vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(xp + (off) * ch), 16))
+    x = LD_BF16(0);  a[0] = vmlaq_f32(a[0], x, w0);
+    x = LD_BF16(1);  a[0] = vmlaq_f32(a[0], x, w1); a[1] = vmlaq_f32(a[1], x, w0);
+    x = LD_BF16(2);  a[0] = vmlaq_f32(a[0], x, w2); a[1] = vmlaq_f32(a[1], x, w1); a[2] = vmlaq_f32(a[2], x, w0);
+    x = LD_BF16(3);  a[0] = vmlaq_f32(a[0], x, w3); a[1] = vmlaq_f32(a[1], x, w2); a[2] = vmlaq_f32(a[2], x, w1); a[3] = vmlaq_f32(a[3], x, w0);
+    x = LD_BF16(4);  a[0] = vmlaq_f32(a[0], x, w4); a[1] = vmlaq_f32(a[1], x, w3); a[2] = vmlaq_f32(a[2], x, w2); a[3] = vmlaq_f32(a[3], x, w1); a[4] = vmlaq_f32(a[4], x, w0);
+    x = LD_BF16(5);  a[0] = vmlaq_f32(a[0], x, w5); a[1] = vmlaq_f32(a[1], x, w4); a[2] = vmlaq_f32(a[2], x, w3); a[3] = vmlaq_f32(a[3], x, w2); a[4] = vmlaq_f32(a[4], x, w1); a[5] = vmlaq_f32(a[5], x, w0);
+    x = LD_BF16(6);  a[0] = vmlaq_f32(a[0], x, w6); a[1] = vmlaq_f32(a[1], x, w5); a[2] = vmlaq_f32(a[2], x, w4); a[3] = vmlaq_f32(a[3], x, w3); a[4] = vmlaq_f32(a[4], x, w2); a[5] = vmlaq_f32(a[5], x, w1);
+    x = LD_BF16(7);  a[1] = vmlaq_f32(a[1], x, w6); a[2] = vmlaq_f32(a[2], x, w5); a[3] = vmlaq_f32(a[3], x, w4); a[4] = vmlaq_f32(a[4], x, w3); a[5] = vmlaq_f32(a[5], x, w2);
+    x = LD_BF16(8);  a[2] = vmlaq_f32(a[2], x, w6); a[3] = vmlaq_f32(a[3], x, w5); a[4] = vmlaq_f32(a[4], x, w4); a[5] = vmlaq_f32(a[5], x, w3);
+    x = LD_BF16(9);  a[3] = vmlaq_f32(a[3], x, w6); a[4] = vmlaq_f32(a[4], x, w5); a[5] = vmlaq_f32(a[5], x, w4);
+    x = LD_BF16(10); a[4] = vmlaq_f32(a[4], x, w6); a[5] = vmlaq_f32(a[5], x, w5);
+    x = LD_BF16(11); a[5] = vmlaq_f32(a[5], x, w6);
+#undef LD_BF16
+}
+
+static inline void dw7_pixel_t_bf16_neon(const ref_block_t *b, const uint16_t *const *x_ptrs, int local_t0, int nb,
+                                         int ti0, int ti1, int F, int f, int j0, int j1, uint16_t *d_blk,
+                                         double sum[SERCE_REF_DW_BATCH], double sum_sq[SERCE_REF_DW_BATCH]) {
+    const int ch = b->ch;
+    const size_t N = (size_t)F * ch;
+    float px_d[SERCE_REF_DW_BATCH][128];
+    for (int t_in = ti0; t_in < ti1; t_in++) {
+        const int b_lo = t_in - 3 > local_t0 ? t_in - 3 - local_t0 : 0;
+        const int b_hi = t_in + 3 < local_t0 + nb - 1 ? t_in + 3 - local_t0 : nb - 1;
+        const uint16_t *x_pix = x_ptrs[t_in] + (size_t)(f + j0 - 3) * ch;
+        for (int bi = b_lo; bi <= b_hi; bi++) {
+            const int s = 3 + t_in - (local_t0 + bi);
+            const int first_t = local_t0 + bi > 3 ? local_t0 + bi - 3 : 0;
+            const float *ws = b->dw + (size_t)s * 7 * ch;
+            float *pb = px_d[bi];
+            if (t_in == first_t) {
+                for (int cc = 0; cc < ch; cc += 4, ws += 28) {
+                    float32x4_t acc = vdupq_n_f32(0.0f);
+                    const uint16_t *xp = x_pix + cc;
+                    for (int j = j0; j < j1; j++, xp += ch)
+                        acc = vmlaq_f32(acc, vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(xp), 16)), vld1q_f32(ws + j * 4));
+                    vst1q_f32(pb + cc, acc);
+                }
+            } else {
+                for (int cc = 0; cc < ch; cc += 4, ws += 28) {
+                    float32x4_t acc = vld1q_f32(pb + cc);
+                    const uint16_t *xp = x_pix + cc;
+                    for (int j = j0; j < j1; j++, xp += ch)
+                        acc = vmlaq_f32(acc, vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(xp), 16)), vld1q_f32(ws + j * 4));
+                    vst1q_f32(pb + cc, acc);
+                }
+            }
+        }
+    }
+    for (int bi = 0; bi < nb; bi++) {
+        const float *pb = px_d[bi];
+        uint16_t *dp = d_blk + (size_t)bi * N + (size_t)f * ch;
+        float32x4_t sv = vdupq_n_f32(0.0f), qv = sv;
+        for (int cc = 0; cc < ch; cc += 4) {
+            const float32x4_t v = vld1q_f32(pb + cc);
+            vst1_u16(dp + cc, vrshrn_n_u32(vreinterpretq_u32_f32(v), 16));
+            sv = vaddq_f32(sv, v);
+            qv = vmlaq_f32(qv, v, v);
+        }
+        sum[bi] += (double)ref_hsum_neon(sv);
+        sum_sq[bi] += (double)ref_hsum_neon(qv);
+    }
+}
+
+static void ref_block_batch_bf16_neon(const ref_block_t *b, const uint16_t *const *x_ptrs, int local_t0, int nb, int W,
+                                      int F, uint16_t *const *y_ptrs, uint16_t *d_blk) {
+    const int ch = b->ch;
+    const int N = F * ch;
+    const int ti0 = local_t0 > 3 ? local_t0 - 3 : 0;
+    const int ti1 = local_t0 + nb + 2 < W ? local_t0 + nb + 3 : W;
+    double sum[SERCE_REF_DW_BATCH] = {0}, sum_sq[SERCE_REF_DW_BATCH] = {0};
+    if (F >= 7) {
+        for (int f = 0; f < 3; f++)
+            dw7_pixel_t_bf16_neon(b, x_ptrs, local_t0, nb, ti0, ti1, F, f, 3 - f, 7, d_blk, sum, sum_sq);
+        float tile_d[SERCE_REF_DW_BATCH][6 * 128];
+        int f0 = 3;
+        for (; f0 + 6 <= F - 3; f0 += 6) {
+            const size_t xoff = (size_t)(f0 - 3) * ch;
+            const size_t doff = (size_t)f0 * ch;
+            for (int t_in = ti0; t_in < ti1; t_in++) {
+                const int b_lo = t_in - 3 > local_t0 ? t_in - 3 - local_t0 : 0;
+                const int b_hi = t_in + 3 < local_t0 + nb - 1 ? t_in + 3 - local_t0 : nb - 1;
+                const uint16_t *x_strip = x_ptrs[t_in] + xoff;
+                for (int bi = b_lo; bi <= b_hi; bi++) {
+                    const int s = 3 + t_in - (local_t0 + bi);
+                    const int first_t = local_t0 + bi > 3 ? local_t0 + bi - 3 : 0;
+                    const float *ws = b->dw + (size_t)s * 7 * ch;
+                    float *tb = tile_d[bi];
+                    if (t_in == first_t) {
+                        for (int cc = 0; cc < ch; cc += 4, ws += 28, tb += 24) {
+                            float32x4_t a[6] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f),
+                                                vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+                            dw7_strip6_1f_bf16_neon(x_strip + cc, ch, ws, a);
+                            for (int k = 0; k < 6; k++) vst1q_f32(tb + k * 4, a[k]);
+                        }
+                    } else {
+                        for (int cc = 0; cc < ch; cc += 4, ws += 28, tb += 24) {
+                            float32x4_t a[6];
+                            for (int k = 0; k < 6; k++) a[k] = vld1q_f32(tb + k * 4);
+                            dw7_strip6_1f_bf16_neon(x_strip + cc, ch, ws, a);
+                            for (int k = 0; k < 6; k++) vst1q_f32(tb + k * 4, a[k]);
+                        }
+                    }
+                }
+            }
+            for (int bi = 0; bi < nb; bi++) {
+                const float *tb = tile_d[bi];
+                uint16_t *dp = d_blk + (size_t)bi * N + doff;
+                float32x4_t sv = vdupq_n_f32(0.0f), qv = sv;
+                for (int cc = 0; cc < ch; cc += 4, tb += 24) {
+                    for (int k = 0; k < 6; k++) {
+                        const float32x4_t v = vld1q_f32(tb + k * 4);
+                        vst1_u16(dp + (size_t)k * ch + cc, vrshrn_n_u32(vreinterpretq_u32_f32(v), 16));
+                        sv = vaddq_f32(sv, v);
+                        qv = vmlaq_f32(qv, v, v);
+                    }
+                }
+                sum[bi] += (double)ref_hsum_neon(sv);
+                sum_sq[bi] += (double)ref_hsum_neon(qv);
+            }
+        }
+        for (; f0 < F - 3; f0++)
+            dw7_pixel_t_bf16_neon(b, x_ptrs, local_t0, nb, ti0, ti1, F, f0, 0, 7, d_blk, sum, sum_sq);
+        for (int f = F - 3; f < F; f++)
+            dw7_pixel_t_bf16_neon(b, x_ptrs, local_t0, nb, ti0, ti1, F, f, 0, F - f + 3, d_blk, sum, sum_sq);
+    } else {
+        for (int f = 0; f < F; f++) {
+            const int j0 = f < 3 ? 3 - f : 0, j1 = F - f + 3 < 7 ? F - f + 3 : 7;
+            dw7_pixel_t_bf16_neon(b, x_ptrs, local_t0, nb, ti0, ti1, F, f, j0, j1, d_blk, sum, sum_sq);
+        }
+    }
+    float g_eff[128];
+    for (int bi = 0; bi < nb; bi++) {
+        const double mean_d = sum[bi] / (double)N;
+        double var_d = sum_sq[bi] / (double)N - mean_d * mean_d;
+        if (var_d < 0.0) var_d = 0.0;
+        const float mean = (float)mean_d;
+        const float inv = 1.0f / sqrtf((float)var_d + 1e-6f);
+        for (int c = 0; c < ch; c++) g_eff[c] = inv * b->norm.g[c];
+        serce_ffn_gelu_gated_bf16_neon(&b->up, &b->down, d_blk + (size_t)bi * N, x_ptrs[local_t0 + bi], b->gamma, mean,
+                                       g_eff, b->norm.b, F, y_ptrs[bi]);
+    }
+}
+
+static void ref_ring_emit_batch_bf16(const ref_block_t *b, const uint16_t *in_ring, int t0, int nb, int F_total,
+                                     int F_freq, uint16_t *out_ring, int out_cap, uint16_t *d_blk) {
+    const size_t stride = (size_t)F_freq * b->ch;
+    const int ti0 = t0 > 3 ? t0 - 3 : 0;
+    const int ti1 = t0 + nb + 2 < F_total ? t0 + nb + 3 : F_total;
+    const int W = ti1 - ti0;
+    const uint16_t *x_ptrs[SERCE_REF_HALO + SERCE_REF_DW_BATCH];
+    uint16_t *y_ptrs[SERCE_REF_DW_BATCH];
+    for (int u = 0; u < W; u++) x_ptrs[u] = in_ring + (size_t)((ti0 + u) % SERCE_REF_RING) * stride;
+    for (int bi = 0; bi < nb; bi++)
+        y_ptrs[bi] = out_cap > 0 ? out_ring + (size_t)((t0 + bi) % out_cap) * stride : out_ring + (size_t)bi * stride;
+    ref_block_batch_bf16_neon(b, x_ptrs, t0 - ti0, nb, W, F_freq, y_ptrs, d_blk);
+}
+
+static int ref_ring_step_bf16(ref_ring_st_t *st, const ref_block_t *b, const uint16_t *in_ring, int n_new, int F_total,
+                              int F_freq, uint16_t *out_ring, int out_cap, uint16_t *d_blk) {
+    const int n_emit = ref_ring_avail(st, n_new, F_total);
+    for (int done = 0; done < n_emit; done += SERCE_REF_DW_BATCH) {
+        const int nb = n_emit - done < SERCE_REF_DW_BATCH ? n_emit - done : SERCE_REF_DW_BATCH;
+        ref_ring_emit_batch_bf16(b, in_ring, st->n_out + done, nb, F_total, F_freq, out_ring, out_cap, d_blk);
+    }
+    st->n_in += n_new;
+    st->n_out += n_emit;
+    return n_emit;
+}
+#endif
+
 static inline float tap(const taps_t *x, const float *bands, int k) {
     return bands[x->idx[k][0]] * x->w[k][0] + bands[x->idx[k][1]] * x->w[k][1];
 }
@@ -1308,10 +1511,24 @@ static void refiner_in_frame(const refiner_t *r, const float *feat, const float 
     }
 }
 
-static size_t ref_stream_bytes(int ch, int deep, int n_mid, int in_ch) {
+static size_t ref_stream_bytes(int ch, int deep, int n_mid, int in_ch, int mid_bf16) {
     const size_t x_stride = (size_t)REF_BINS * ch;
     const size_t y_stride = (size_t)REF_LOW * deep;
     const size_t max_stride = x_stride > y_stride ? x_stride : y_stride;
+    if (mid_bf16) {
+        const size_t d_x = sizeof(float) * SERCE_REF_DW_BATCH * x_stride;
+        const size_t d_y = sizeof(uint16_t) * SERCE_REF_DW_BATCH * y_stride;
+        return serce_align64(sizeof(float) * SERCE_REF_RING * x_stride) +           /* x0_ring */
+               serce_align64(sizeof(float) * SERCE_REF_XENC_RING * x_stride) +      /* x_enc_ring */
+               serce_align64(sizeof(float) * SERCE_REF_RING * x_stride) +           /* x_dec_ring */
+               serce_align64(sizeof(uint16_t) * SERCE_REF_RING * y_stride) * (size_t)n_mid + /* mid_ring_bf16[] */
+               serce_align64(sizeof(uint16_t) * SERCE_REF_DW_BATCH * y_stride) +    /* tmp_y_bf16 */
+               serce_align64(sizeof(float) * y_stride) +                            /* tmp_y (1-frame staging) */
+               serce_align64(sizeof(float) * SERCE_REF_DW_BATCH * x_stride) +       /* tmp_x */
+               serce_align64(d_x > d_y ? d_x : d_y) +                               /* d_blk */
+               serce_align64(sizeof(float) * SERCE_REF_SRC_RING * REF_BINS * 5) +
+               serce_align64(sizeof(float) * 3 * REF_BINS * in_ch);
+    }
     return serce_align64(sizeof(float) * SERCE_REF_RING * x_stride) +        /* x0_ring */
            serce_align64(sizeof(float) * SERCE_REF_XENC_RING * x_stride) +   /* x_enc_ring */
            serce_align64(sizeof(float) * SERCE_REF_RING * x_stride) +        /* x_dec_ring */
@@ -1327,7 +1544,7 @@ size_t refiner_arena_bytes(int F) {
     (void)F;
     return serce_align64(sizeof(float) * REF_FFT) +
            serce_align64(sizeof(fftwf_complex) * REF_BINS) +
-           ref_stream_bytes(REF_CH, REF_DEEP, REF_MID, REF_IN);
+           ref_stream_bytes(REF_CH, REF_DEEP, REF_MID, REF_IN, 0);
 }
 
 int refiner_run_arena(const refiner_t *r, const float *feat, const float *o, const float *src, int src_fft, int F, uint64_t *rng,
@@ -1581,7 +1798,23 @@ static void wavehax_in_frame(const wavehax_t *w, const float *mel, const float *
     }
 }
 
-size_t wavehax_arena_bytes(int F) {
+static inline int wavehax_use_bf16(const wavehax_t *w) {
+#if defined(SERCE_ARMV7_NEON)
+    if (!w || (WH_DEEP < 8) || (WH_DEEP & 7) != 0) return 0;
+    for (int i = 0; i < WH_MID; i++) {
+        const ref_block_t *b = &w->mid[i];
+        if (b->up.qtype != SERCE_DT_S6_COL || b->down.qtype != SERCE_DT_S6_COL ||
+            (b->up.in & 7) != 0 || (b->up.out & 7) != 0 || (b->down.out & 7) != 0)
+            return 0;
+    }
+    return 1;
+#else
+    (void)w;
+    return 0;
+#endif
+}
+
+size_t wavehax_arena_bytes(const wavehax_t *w, int F) {
     const size_t pers = serce_align64(sizeof(float) * (size_t)F) +
                         serce_align64(sizeof(float) * (size_t)F * WH_MEL_DIM) +
                         serce_align64(sizeof(float) * (size_t)F) +
@@ -1589,7 +1822,7 @@ size_t wavehax_arena_bytes(int F) {
                         serce_align64(sizeof(fftwf_complex) * REF_BINS);
     const size_t stage0 = serce_align64(sizeof(float) * (size_t)F * MEL) +
                           serce_align64(sizeof(float) * (size_t)F * WH_MEL_DIM);
-    const size_t stream = ref_stream_bytes(WH_CH, WH_DEEP, WH_MID, WH_IN);
+    const size_t stream = ref_stream_bytes(WH_CH, WH_DEEP, WH_MID, WH_IN, wavehax_use_bf16(w));
     return pers + (stage0 > stream ? stage0 : stream);
 }
 
@@ -1597,10 +1830,11 @@ int wavehax_run_arena(const wavehax_t *w, const float *mel, int F, uint64_t *rng
     if (F < 1) return -1;
     const int L = (F - 1) * SERCE_HOP;
     if (L <= 0) return 0;
+    const int use_bf16 = wavehax_use_bf16(w);
     void *own_raw = NULL;
     serce_arena_t local = {0};
     if (!a) {
-        const size_t cap = wavehax_arena_bytes(F);
+        const size_t cap = wavehax_arena_bytes(w, F);
         own_raw = fftwf_malloc(cap + 64);
         if (!own_raw) return -1;
         local.base = (unsigned char *)(((uintptr_t)own_raw + 63u) & ~(uintptr_t)63u);
@@ -1646,15 +1880,32 @@ int wavehax_run_arena(const wavehax_t *w, const float *mel, int F, uint64_t *rng
     float *x0_ring = serce_arena_alloc(a, sizeof(float) * SERCE_REF_RING * x_stride);
     float *x_enc_ring = serce_arena_alloc(a, sizeof(float) * SERCE_REF_XENC_RING * x_stride);
     float *x_dec_ring = serce_arena_alloc(a, sizeof(float) * SERCE_REF_RING * x_stride);
-    float *mid_ring[WH_MID];
+    float *mid_ring[WH_MID] = {0};
+    uint16_t *mid_ring_bf16[WH_MID] = {0};
+    uint16_t *tmp_y_bf16 = NULL;
+    float *tmp_y = NULL, *tmp_x = NULL, *d_blk = NULL;
     int ok = x0_ring && x_enc_ring && x_dec_ring;
-    for (int i = 0; i < WH_MID; i++) {
-        mid_ring[i] = serce_arena_alloc(a, sizeof(float) * SERCE_REF_RING * y_stride);
-        ok = ok && mid_ring[i];
+    if (use_bf16) {
+        const size_t d_x = sizeof(float) * SERCE_REF_DW_BATCH * x_stride;
+        const size_t d_y = sizeof(uint16_t) * SERCE_REF_DW_BATCH * y_stride;
+        for (int i = 0; i < WH_MID; i++) {
+            mid_ring_bf16[i] = serce_arena_alloc(a, sizeof(uint16_t) * SERCE_REF_RING * y_stride);
+            ok = ok && mid_ring_bf16[i];
+        }
+        tmp_y_bf16 = serce_arena_alloc(a, sizeof(uint16_t) * SERCE_REF_DW_BATCH * y_stride);
+        tmp_y = serce_arena_alloc(a, sizeof(float) * y_stride);
+        tmp_x = serce_arena_alloc(a, sizeof(float) * SERCE_REF_DW_BATCH * x_stride);
+        d_blk = serce_arena_alloc(a, d_x > d_y ? d_x : d_y);
+        ok = ok && tmp_y_bf16;
+    } else {
+        for (int i = 0; i < WH_MID; i++) {
+            mid_ring[i] = serce_arena_alloc(a, sizeof(float) * SERCE_REF_RING * y_stride);
+            ok = ok && mid_ring[i];
+        }
+        tmp_y = serce_arena_alloc(a, sizeof(float) * SERCE_REF_DW_BATCH * y_stride);
+        tmp_x = serce_arena_alloc(a, sizeof(float) * SERCE_REF_DW_BATCH * x_stride);
+        d_blk = serce_arena_alloc(a, sizeof(float) * SERCE_REF_DW_BATCH * max_stride);
     }
-    float *tmp_y = serce_arena_alloc(a, sizeof(float) * SERCE_REF_DW_BATCH * y_stride);
-    float *tmp_x = serce_arena_alloc(a, sizeof(float) * SERCE_REF_DW_BATCH * x_stride);
-    float *d_blk = serce_arena_alloc(a, sizeof(float) * SERCE_REF_DW_BATCH * max_stride);
     float *x_flat = NULL;
     float *src_save_ring = serce_arena_alloc(a, sizeof(float) * SERCE_REF_SRC_RING * REF_BINS * 5);
     float *in_ring = serce_arena_alloc(a, sizeof(float) * 3 * REF_BINS * WH_IN);
@@ -1699,6 +1950,13 @@ int wavehax_run_arena(const wavehax_t *w, const float *mel, int F, uint64_t *rng
             ref_ring_emit_batch(&w->enc, x0_ring, t0, nb, F, REF_BINS, x_enc_ring, SERCE_REF_XENC_RING, d_blk, x_flat);
             for (int k = 0; k < nb; k++) {
                 const int t = t0 + k;
+#if defined(SERCE_ARMV7_NEON)
+                if (use_bf16) {
+                    conv2_stride2_frame(&w->low, x_enc_ring + (size_t)(t % SERCE_REF_XENC_RING) * x_stride, REF_BINS, 0,
+                                        2, REF_LOW, tmp_y);
+                    serce_f32_to_bf16_neon(tmp_y, mid_ring_bf16[0] + (size_t)(t % SERCE_REF_RING) * y_stride, y_stride);
+                } else
+#endif
                 conv2_stride2_frame(&w->low, x_enc_ring + (size_t)(t % SERCE_REF_XENC_RING) * x_stride, REF_BINS, 0, 2,
                                     REF_LOW, mid_ring[0] + (size_t)(t % SERCE_REF_RING) * y_stride);
             }
@@ -1707,22 +1965,46 @@ int wavehax_run_arena(const wavehax_t *w, const float *mel, int F, uint64_t *rng
         enc_st.n_out += n_enc;
 
         int n_cur = n_enc;
-        for (int i = 0; i < WH_MID - 1; i++)
-            n_cur = ref_ring_step(&mid_st[i], &w->mid[i], mid_ring[i], n_cur, F, REF_LOW, mid_ring[i + 1],
-                                  SERCE_REF_RING, d_blk, x_flat);
-
-        const int n_m5 = ref_ring_avail(&mid_st[WH_MID - 1], n_cur, F);
-        for (int done = 0; done < n_m5; done += SERCE_REF_DW_BATCH) {
-            const int nb = n_m5 - done < SERCE_REF_DW_BATCH ? n_m5 - done : SERCE_REF_DW_BATCH;
-            const int t0 = mid_st[WH_MID - 1].n_out + done;
-            ref_ring_emit_batch(&w->mid[WH_MID - 1], mid_ring[WH_MID - 1], t0, nb, F, REF_LOW, tmp_y, 0, d_blk, x_flat);
-            for (int k = 0; k < nb; k++) {
-                const int t = t0 + k;
-                float *yk = tmp_y + (size_t)k * y_stride;
-                frame_norm(&w->mid_norm, yk, REF_LOW, WH_DEEP);
-                const float *skip = x_enc_ring + (size_t)(t % SERCE_REF_XENC_RING) * x_stride;
-                conv2_frame_add_from_skip(&w->high, yk, REF_LOW, 1, REF_LOW, skip,
-                                          x_dec_ring + (size_t)(t % SERCE_REF_RING) * x_stride, REF_BINS * WH_CH);
+        int n_m5;
+#if defined(SERCE_ARMV7_NEON)
+        if (use_bf16) {
+            for (int i = 0; i < WH_MID - 1; i++)
+                n_cur = ref_ring_step_bf16(&mid_st[i], &w->mid[i], mid_ring_bf16[i], n_cur, F, REF_LOW,
+                                           mid_ring_bf16[i + 1], SERCE_REF_RING, (uint16_t *)d_blk);
+            n_m5 = ref_ring_avail(&mid_st[WH_MID - 1], n_cur, F);
+            for (int done = 0; done < n_m5; done += SERCE_REF_DW_BATCH) {
+                const int nb = n_m5 - done < SERCE_REF_DW_BATCH ? n_m5 - done : SERCE_REF_DW_BATCH;
+                const int t0 = mid_st[WH_MID - 1].n_out + done;
+                ref_ring_emit_batch_bf16(&w->mid[WH_MID - 1], mid_ring_bf16[WH_MID - 1], t0, nb, F, REF_LOW,
+                                         tmp_y_bf16, 0, (uint16_t *)d_blk);
+                for (int k = 0; k < nb; k++) {
+                    const int t = t0 + k;
+                    serce_bf16_to_f32_neon(tmp_y_bf16 + (size_t)k * y_stride, tmp_y, y_stride);
+                    frame_norm(&w->mid_norm, tmp_y, REF_LOW, WH_DEEP);
+                    const float *skip = x_enc_ring + (size_t)(t % SERCE_REF_XENC_RING) * x_stride;
+                    conv2_frame_add_from_skip(&w->high, tmp_y, REF_LOW, 1, REF_LOW, skip,
+                                              x_dec_ring + (size_t)(t % SERCE_REF_RING) * x_stride, REF_BINS * WH_CH);
+                }
+            }
+        } else
+#endif
+        {
+            for (int i = 0; i < WH_MID - 1; i++)
+                n_cur = ref_ring_step(&mid_st[i], &w->mid[i], mid_ring[i], n_cur, F, REF_LOW, mid_ring[i + 1],
+                                      SERCE_REF_RING, d_blk, x_flat);
+            n_m5 = ref_ring_avail(&mid_st[WH_MID - 1], n_cur, F);
+            for (int done = 0; done < n_m5; done += SERCE_REF_DW_BATCH) {
+                const int nb = n_m5 - done < SERCE_REF_DW_BATCH ? n_m5 - done : SERCE_REF_DW_BATCH;
+                const int t0 = mid_st[WH_MID - 1].n_out + done;
+                ref_ring_emit_batch(&w->mid[WH_MID - 1], mid_ring[WH_MID - 1], t0, nb, F, REF_LOW, tmp_y, 0, d_blk, x_flat);
+                for (int k = 0; k < nb; k++) {
+                    const int t = t0 + k;
+                    float *yk = tmp_y + (size_t)k * y_stride;
+                    frame_norm(&w->mid_norm, yk, REF_LOW, WH_DEEP);
+                    const float *skip = x_enc_ring + (size_t)(t % SERCE_REF_XENC_RING) * x_stride;
+                    conv2_frame_add_from_skip(&w->high, yk, REF_LOW, 1, REF_LOW, skip,
+                                              x_dec_ring + (size_t)(t % SERCE_REF_RING) * x_stride, REF_BINS * WH_CH);
+                }
             }
         }
         mid_st[WH_MID - 1].n_in += n_cur;

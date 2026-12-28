@@ -109,7 +109,7 @@ void wavehax_load(loader_t *L, wavehax_t *w);
 int wavehax_plan(wavehax_t *w); /* not thread-safe, so at load time; 0 on success */
 void wavehax_free(wavehax_t *w);
 /* Log mels (F x MEL) -> (F - 1) * SERCE_HOP samples. rng NULL: no noise. 0 on success. */
-size_t wavehax_arena_bytes(int F);
+size_t wavehax_arena_bytes(const wavehax_t *w, int F);
 int wavehax_run_arena(const wavehax_t *w, const float *mel, int F, uint64_t *rng, float *wav, serce_arena_t *a);
 int wavehax_run(const wavehax_t *w, const float *mel, int F, uint64_t *rng, float *wav);
 

@@ -253,6 +253,31 @@ static void test_edge_cases(const char *weights) {
         CHECK(serce_load(path, err, sizeof err) == NULL, "load accepted bad magic file");
         unlink(path);
     }
+    unsigned char w2[64] = "SERCEW02";
+    put_u32_le(w2 + 8, 1);
+    put_u16_le(w2 + 12, 5);
+    memcpy(w2 + 14, "embed", 5);
+    w2[19] = 2;
+    w2[20] = 9; /* invalid dtype */
+    put_u32_le(w2 + 21, 2);
+    put_u32_le(w2 + 25, 2);
+    if (write_temp("/tmp/serce_w2dt_XXXXXX", w2, 48, path) == 0) {
+        CHECK(serce_load(path, err, sizeof err) == NULL, "load accepted SERCEW02 bad dtype");
+        unlink(path);
+    }
+    w2[20] = SERCE_DT_S8_COL;
+    put_u32_le(w2 + 21, 65536);
+    put_u32_le(w2 + 25, 65536);
+    if (write_temp("/tmp/serce_w2ovf_XXXXXX", w2, 48, path) == 0) {
+        CHECK(serce_load(path, err, sizeof err) == NULL, "load accepted SERCEW02 dims overflow");
+        unlink(path);
+    }
+    put_u32_le(w2 + 21, 8);
+    put_u32_le(w2 + 25, 8);
+    if (write_temp("/tmp/serce_w2trunc_XXXXXX", w2, 48, path) == 0) {
+        CHECK(serce_load(path, err, sizeof err) == NULL, "load accepted SERCEW02 truncated payload");
+        unlink(path);
+    }
 
     if (weights && *weights && access(weights, R_OK) == 0) {
         serce_model *m = serce_load(weights, err, sizeof err);
