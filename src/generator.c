@@ -221,16 +221,66 @@ done:
 
 static void get_conv2(loader_t *L, conv2_t *c, const char *p, int kt, int kf, int in, int out) {
     char n[96];
+    memset(c, 0, sizeof *c);
+    c->kt = kt, c->kf = kf, c->in = in, c->out = out;
     snprintf(n, sizeof n, "%s.w", p);
-    float *w = need4(L, n, 4, kt, kf, in, out);
-    if (!L->failed && w && pack_w_inplace(w, kt * kf * in, out) != 0) {
-        snprintf(L->err, L->errlen, "out of memory");
-        L->failed = 1;
+    uint32_t want[4] = {(uint32_t)kt, (uint32_t)kf, (uint32_t)in, (uint32_t)out};
+    entry_t *e = find_entry(L, n, 4, want);
+    if (!L->failed && e) {
+        const int row_in = kt * kf * in;
+        const int is_low = strcmp(p, "wh.low") == 0 && kt == 1;
+        const int is_high = strcmp(p, "wh.high") == 0 && kt == 1 && kf <= 4;
+        if (e->dtype == SERCE_DT_S8_COL || e->dtype == SERCE_DT_S6_COL) {
+            const size_t cnt = (size_t)row_in * (size_t)out;
+            const size_t data_bytes = e->dtype == SERCE_DT_S8_COL ? cnt : (cnt * 6 + 7) / 8;
+            int8_t *wq = malloc(cnt);
+            float *sw = malloc(sizeof(float) * (size_t)out);
+            if (!wq || !sw) {
+                free(wq);
+                free(sw);
+                snprintf(L->err, L->errlen, "out of memory");
+                L->failed = 1;
+            } else {
+                if (e->dtype == SERCE_DT_S8_COL) memcpy(wq, e->raw, cnt);
+                else serce_unpack_u6_to_s8(e->raw, cnt, wq);
+                memcpy(sw, e->raw + data_bytes, sizeof(float) * (size_t)out);
+                if (is_low) {
+                    c->q_mode = 1;
+                    serce_pack_q_matrix(L, wq, sw, row_in, out, e->dtype, &c->q_low);
+                } else if (is_high) {
+                    c->q_mode = 2;
+                    for (int df = 0; df < kf; df++)
+                        serce_pack_q_matrix(L, wq + (size_t)df * in * out, sw, in, out, e->dtype, &c->q_tap[df]);
+                } else {
+                    snprintf(L->err, L->errlen, "tensor %s cannot be quantized", n);
+                    L->failed = 1;
+                }
+                free(wq);
+                free(sw);
+            }
+        } else {
+            float *w = entry_as_f32(L, e, n);
+            const uint8_t qpol = L->quant_req && (is_low || is_high) ? serce_quant_policy(p, row_in, out, L->is_fast_tr) : SERCE_DT_FP32;
+            if (!L->failed && w && qpol != SERCE_DT_FP32) {
+                if (is_low) {
+                    c->q_mode = 1;
+                    serce_quantize_and_pack(L, w, row_in, out, qpol, &c->q_low);
+                } else {
+                    c->q_mode = 2;
+                    for (int df = 0; df < kf; df++)
+                        serce_quantize_and_pack(L, w + (size_t)df * in * out, in, out, qpol, &c->q_tap[df]);
+                }
+            } else if (!L->failed && w) {
+                if (pack_w_inplace(w, row_in, out) != 0) {
+                    snprintf(L->err, L->errlen, "out of memory");
+                    L->failed = 1;
+                }
+                c->w = w;
+            }
+        }
     }
-    c->w = w;
     snprintf(n, sizeof n, "%s.b", p);
     c->b = need(L, n, 1, out, 0, 0);
-    c->kt = kt, c->kf = kf, c->in = in, c->out = out;
 }
 
 static void get_frame_norm(loader_t *L, frame_norm_t *x, const char *p, int ch) {
@@ -353,8 +403,12 @@ static void conv2_frame(const conv2_t *c, const float *x, int T, int Fi, int t, 
                 const int f0 = pad - df > 0 ? pad - df : 0;
                 const int f1 = Fi + pad - df < Fo ? Fi + pad - df : Fo;
                 if (f1 > f0) {
-                    linear_packed_add(c->w, c->kt * c->kf * c->in, (dt * c->kf + df) * c->in, c->in, c->out,
-                                      x + ((size_t)s * Fi + f0 + df - pad) * c->in, f1 - f0, y + (size_t)f0 * c->out, NULL, 0);
+                    const float *xp = x + ((size_t)s * Fi + f0 + df - pad) * c->in;
+                    if (c->q_mode == 2 && dt == 0 && df < c->kf)
+                        serce_linear_q_dispatch(&c->q_tap[df], xp, f1 - f0, y + (size_t)f0 * c->out, NULL, 1);
+                    else
+                        linear_packed_add(c->w, c->kt * c->kf * c->in, (dt * c->kf + df) * c->in, c->in, c->out,
+                                          xp, f1 - f0, y + (size_t)f0 * c->out, NULL, 0);
                 }
             }
             continue;
@@ -380,7 +434,10 @@ static void conv2_stride2_frame(const conv2_t *c, const float *x, int Fi, int t,
         if (hi > lo) memcpy(dst + (size_t)lo * c->in, xt + (size_t)(first + lo) * c->in, sizeof(float) * (size_t)(hi - lo) * c->in);
         if (hi < c->kf) memset(dst + (size_t)hi * c->in, 0, sizeof(float) * (size_t)(c->kf - hi) * c->in);
     }
-    linear_packed_add(c->w, row_in, 0, row_in, c->out, pack, Fo, y, c->b, 0);
+    if (c->q_mode == 1)
+        serce_linear_q_dispatch(&c->q_low, pack, Fo, y, c->b, 0);
+    else
+        linear_packed_add(c->w, row_in, 0, row_in, c->out, pack, Fo, y, c->b, 0);
 }
 
 /* FrameNorm on one frame (F x ch), in place. */
@@ -415,6 +472,39 @@ static void frame_norm(const frame_norm_t *n, float *x, int F, int ch) {
         for (int f = 0; f < F; f++) {
             float *xf = x + (size_t)f * ch;
             for (int c = 0; c < ch; c++) xf[c] = (xf[c] - mean) * g_eff[c] + n->b[c];
+        }
+    } else {
+        for (int f = 0; f < F; f++) {
+            float *xf = x + (size_t)f * ch;
+            for (int c = 0; c < ch; c++) xf[c] = (xf[c] - mean) * (inv * n->g[c]) + n->b[c];
+        }
+    }
+#elif defined(SERCE_ARMV7_NEON)
+    const int N = F * ch;
+    const float mean = sum_f32(x, N) / (float)N;
+    const float32x4_t vm = vdupq_n_f32(mean);
+    float32x4_t vs = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 4 <= N; i += 4) {
+        const float32x4_t d = vsubq_f32(vld1q_f32(x + i), vm);
+        vs = vmlaq_f32(vs, d, d);
+    }
+    const float32x2_t v2 = vadd_f32(vget_low_f32(vs), vget_high_f32(vs));
+    float var = vget_lane_f32(vpadd_f32(v2, v2), 0);
+    for (; i < N; i++) {
+        const float d = x[i] - mean;
+        var += d * d;
+    }
+    const float inv = 1.0f / sqrtf(var / (float)N + 1e-6f);
+    if (ch <= 128) {
+        float g_eff[128];
+        for (int c = 0; c < ch; c++) g_eff[c] = inv * n->g[c];
+        for (int f = 0; f < F; f++) {
+            float *xf = x + (size_t)f * ch;
+            int c = 0;
+            for (; c + 4 <= ch; c += 4)
+                vst1q_f32(xf + c, vmlaq_f32(vld1q_f32(n->b + c), vsubq_f32(vld1q_f32(xf + c), vm), vld1q_f32(g_eff + c)));
+            for (; c < ch; c++) xf[c] = (xf[c] - mean) * g_eff[c] + n->b[c];
         }
     } else {
         for (int f = 0; f < F; f++) {
@@ -477,6 +567,50 @@ static inline void dw7_pixel_ch4(const float *wc, const float *x, int F, int ch,
         }
     }
     memcpy(d + (size_t)f * ch + c, (float[4]){a0, a1, a2, a3}, 4 * sizeof(float));
+}
+#elif defined(SERCE_ARMV7_NEON)
+static inline void dw7_pixel_vec(const float *wc, const float *x, int F, int ch, int t, int f, int c, int s0, int s1, int j0,
+                                 int j1, float *d) {
+    float32x4_t sum = vdupq_n_f32(0.0f);
+    for (int s = s0; s < s1; s++) {
+        const float *w = wc + (size_t)(s * 7 + j0) * 4;
+        const float *v = x + ((size_t)(t + s - 3) * F + f + j0 - 3) * ch + c;
+        for (int j = j0; j < j1; j++, w += 4, v += ch) sum = vmlaq_f32(sum, vld1q_f32(w), vld1q_f32(v));
+    }
+    vst1q_f32(d + (size_t)f * ch + c, sum);
+}
+
+static inline void dw7_strip6_vec(const float *wc, const float *x, int F, int ch, int t, int f, int c, int s0, int s1,
+                                  float *d) {
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, a2 = a0, a3 = a0, a4 = a0, a5 = a0;
+    const size_t row_step = (size_t)F * ch;
+    const float *xp_row = x + ((size_t)(t + s0 - 3) * F + (f - 3)) * ch + c;
+    const float *wp = wc + (size_t)(s0 * 7) * 4;
+    for (int s = s0; s < s1; s++, xp_row += row_step, wp += 28) {
+        const float32x4_t w0 = vld1q_f32(wp + 0), w1 = vld1q_f32(wp + 4), w2 = vld1q_f32(wp + 8);
+        const float32x4_t w3 = vld1q_f32(wp + 12), w4 = vld1q_f32(wp + 16), w5 = vld1q_f32(wp + 20), w6 = vld1q_f32(wp + 24);
+        const float *xp = xp_row;
+        float32x4_t xv;
+        xv = vld1q_f32(xp); xp += ch; a0 = vmlaq_f32(a0, xv, w0);
+        xv = vld1q_f32(xp); xp += ch; a0 = vmlaq_f32(a0, xv, w1); a1 = vmlaq_f32(a1, xv, w0);
+        xv = vld1q_f32(xp); xp += ch; a0 = vmlaq_f32(a0, xv, w2); a1 = vmlaq_f32(a1, xv, w1); a2 = vmlaq_f32(a2, xv, w0);
+        xv = vld1q_f32(xp); xp += ch; a0 = vmlaq_f32(a0, xv, w3); a1 = vmlaq_f32(a1, xv, w2); a2 = vmlaq_f32(a2, xv, w1); a3 = vmlaq_f32(a3, xv, w0);
+        xv = vld1q_f32(xp); xp += ch; a0 = vmlaq_f32(a0, xv, w4); a1 = vmlaq_f32(a1, xv, w3); a2 = vmlaq_f32(a2, xv, w2); a3 = vmlaq_f32(a3, xv, w1); a4 = vmlaq_f32(a4, xv, w0);
+        xv = vld1q_f32(xp); xp += ch; a0 = vmlaq_f32(a0, xv, w5); a1 = vmlaq_f32(a1, xv, w4); a2 = vmlaq_f32(a2, xv, w3); a3 = vmlaq_f32(a3, xv, w2); a4 = vmlaq_f32(a4, xv, w1); a5 = vmlaq_f32(a5, xv, w0);
+        xv = vld1q_f32(xp); xp += ch; a0 = vmlaq_f32(a0, xv, w6); a1 = vmlaq_f32(a1, xv, w5); a2 = vmlaq_f32(a2, xv, w4); a3 = vmlaq_f32(a3, xv, w3); a4 = vmlaq_f32(a4, xv, w2); a5 = vmlaq_f32(a5, xv, w1);
+        xv = vld1q_f32(xp); xp += ch; a1 = vmlaq_f32(a1, xv, w6); a2 = vmlaq_f32(a2, xv, w5); a3 = vmlaq_f32(a3, xv, w4); a4 = vmlaq_f32(a4, xv, w3); a5 = vmlaq_f32(a5, xv, w2);
+        xv = vld1q_f32(xp); xp += ch; a2 = vmlaq_f32(a2, xv, w6); a3 = vmlaq_f32(a3, xv, w5); a4 = vmlaq_f32(a4, xv, w4); a5 = vmlaq_f32(a5, xv, w3);
+        xv = vld1q_f32(xp); xp += ch; a3 = vmlaq_f32(a3, xv, w6); a4 = vmlaq_f32(a4, xv, w5); a5 = vmlaq_f32(a5, xv, w4);
+        xv = vld1q_f32(xp); xp += ch; a4 = vmlaq_f32(a4, xv, w6); a5 = vmlaq_f32(a5, xv, w5);
+        xv = vld1q_f32(xp); a5 = vmlaq_f32(a5, xv, w6);
+    }
+    float *dp = d + (size_t)f * ch + c;
+    vst1q_f32(dp, a0); dp += ch;
+    vst1q_f32(dp, a1); dp += ch;
+    vst1q_f32(dp, a2); dp += ch;
+    vst1q_f32(dp, a3); dp += ch;
+    vst1q_f32(dp, a4); dp += ch;
+    vst1q_f32(dp, a5);
 }
 #else
 static inline void dw7_pixel_vec(const float *wc, const float *x, int F, int ch, int t, int f, int c, int s0, int s1, int j0,

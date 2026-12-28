@@ -44,7 +44,13 @@ int mel_flow_sample(const mel_flow_t *g, const float *lat, const float *dec, con
 #define REF_LOW ((REF_BINS + 1) / 2) /* bins at half resolution */
 #define REF_MID 6
 
-typedef struct { const float *w, *b; int kt, kf, in, out; } conv2_t; /* w: (kt, kf, in, out) */
+typedef struct {
+    const float *w, *b;
+    int kt, kf, in, out;
+    int q_mode;         /* 0=FP32, 1=q_low (single kf*in x out), 2=q_tap[kf] */
+    linear_t q_low;
+    linear_t q_tap[4];
+} conv2_t; /* w: (kt, kf, in, out) */
 typedef struct { const float *g, *b; } frame_norm_t;
 typedef struct { const float *dw, *gamma; frame_norm_t norm; linear_t up, down; int ch; } ref_block_t; /* dw: (7, 7, ch) */
 typedef struct { int idx[REF_BINS][2]; float w[REF_BINS][2]; } taps_t; /* two bands per bin */

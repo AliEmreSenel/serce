@@ -716,6 +716,74 @@ __asm__(
     "pop {r4-r11, pc}\n\t"
     ".size serce_pack_x4_arm, .-serce_pack_x4_arm\n\t"
 );
+#endif
+
+#if SERCE_ARMV6_SMLAD
+/* ARMv6 SMLAD 3x2 integer GEMM inner kernel: 12 insns / 12 MACs, 0 stack spills.
+ * r0=xp (groups*k2*3 u32 packed s16x2), r1=wp (k2 u32 {w_c0_k0,w_c1_k0,w_c0_k1,w_c1_k1}),
+ * r2=k2, r3=out (int32*), [sp+0]=out_stride_bytes, [sp+4]=groups. */
+__asm__(
+    ".text\n\t"
+    ".align 2\n\t"
+    ".global serce_qgemm_3x2_smlad\n\t"
+    ".type serce_qgemm_3x2_smlad, %function\n\t"
+    "serce_qgemm_3x2_smlad:\n\t"
+    "cmp r2, #0\n\t"
+    "bxle lr\n\t"
+    "push {r4-r11, lr}\n\t"
+    "ldr r12, [sp, #40]\n\t"
+    "cmp r12, #0\n\t"
+    "ble 2f\n\t"
+    "ldr r14, [sp, #36]\n\t"
+    "sub sp, sp, #20\n\t"
+    "str r1, [sp, #0]\n\t"
+    "str r2, [sp, #4]\n\t"
+    "str r3, [sp, #8]\n\t"
+    "str r14, [sp, #12]\n\t"
+    "str r12, [sp, #16]\n\t"
+    "0:\n\t"
+    "ldr r1, [sp, #0]\n\t"
+    "ldr r2, [sp, #4]\n\t"
+    "ldr r3, [sp, #8]\n\t"
+    "ldr r14, [sp, #12]\n\t"
+    "ldmia r3, {r4, r5}\n\t"
+    "add r3, r3, r14\n\t"
+    "ldmia r3, {r6, r7}\n\t"
+    "add r3, r3, r14\n\t"
+    "ldmia r3, {r8, r9}\n\t"
+    "1:\n\t"
+    "ldmia r0!, {r10, r11, r12}\n\t"
+    "ldr r3, [r1], #4\n\t"
+    "sxtb16 lr, r3\n\t"
+    "smlad r4, r10, lr, r4\n\t"
+    "sxtb16 r3, r3, ror #8\n\t"
+    "smlad r6, r11, lr, r6\n\t"
+    "smlad r8, r12, lr, r8\n\t"
+    "smlad r5, r10, r3, r5\n\t"
+    "smlad r7, r11, r3, r7\n\t"
+    "smlad r9, r12, r3, r9\n\t"
+    "subs r2, r2, #1\n\t"
+    "bne 1b\n\t"
+    "ldr r3, [sp, #8]\n\t"
+    "ldr r14, [sp, #12]\n\t"
+    "stmia r3, {r4, r5}\n\t"
+    "add r3, r3, r14\n\t"
+    "stmia r3, {r6, r7}\n\t"
+    "add r3, r3, r14\n\t"
+    "stmia r3, {r8, r9}\n\t"
+    "add r3, r3, r14\n\t"
+    "str r3, [sp, #8]\n\t"
+    "ldr r12, [sp, #16]\n\t"
+    "subs r12, r12, #1\n\t"
+    "str r12, [sp, #16]\n\t"
+    "bne 0b\n\t"
+    "add sp, sp, #20\n\t"
+    "2:\n\t"
+    "pop {r4-r11, pc}\n\t"
+    ".size serce_qgemm_3x2_smlad, .-serce_qgemm_3x2_smlad\n\t"
+);
+#endif
+#if defined(__arm__) && defined(__ARM_FP) && !defined(__ARM_NEON) && !defined(__thumb__)
 
 /* ARM1176JZF-S VFPv2 short-vector (LEN=8, STRIDE=1): x[i] += y[i] for 8*(n>>3) elements. */
 __attribute__((noinline)) void serce_add_vfpvec(float *x, const float *y, size_t n) {
@@ -828,6 +896,8 @@ typedef struct {
 
 struct serce_model {
     unsigned char *data; /* the weight file; every tensor points into it */
+    void **owned;        /* unpacked fp16 and packed quantized buffers */
+    uint32_t n_owned;
     serce_lexicon *lexicon; /* bilingual models, with the network that tells the languages apart */
     serce_language language;
     flow_t flow;
@@ -920,6 +990,11 @@ serce_model *serce_load(const char *path, char *err, size_t errlen) {
     }
     fclose(f);
     if (!m) return NULL;
+    {
+        const char *qe = getenv("SERCE_QUANT");
+        L.quant_req = (qe && qe[0] == '1');
+        L.is_fast_tr = (!L.failed && !has_tensor(&L, "wh.inp.w") && !has_tensor(&L, "mel.inp.w") && has_tensor(&L, "voc.inp.w"));
+    }
 
     for (uint32_t i = 0; !L.failed && i < L.n; i++) {
         if (L.e[i].name_len == 5 && memcmp(L.e[i].name, "embed", 5) == 0) {
@@ -1009,6 +1084,8 @@ serce_model *serce_load(const char *path, char *err, size_t errlen) {
     }
     if (m->vocab == SERCE_BILINGUAL_VOCAB) language_load(&L, &m->language);
     free(L.e);
+    m->owned = L.owned;
+    m->n_owned = L.n_owned;
     if (L.failed || (m->vocab == SERCE_BILINGUAL_VOCAB && !(m->lexicon = serce_lexicon_load(path, &m->language, err, errlen)))) {
         serce_free(m);
         return NULL;
@@ -1069,6 +1146,7 @@ void serce_free(serce_model *m) {
     if (m->inv) fftwf_destroy_plan(m->inv);
     refiner_free(&m->refiner);
     wavehax_free(&m->wavehax);
+    serce_free_owned(m->owned, m->n_owned);
     free(m->data);
     free(m);
 }
@@ -1647,6 +1725,8 @@ done:
 
 struct serce_tn {
     unsigned char *data;
+    void **owned;
+    uint32_t n_owned;
     const float *embed;
     int vocab, n_tags;
     enc_block_t blk[2];
@@ -1699,6 +1779,8 @@ serce_tn *serce_tn_load(const char *path, char *err, size_t errlen) {
     get_norm(&L, &tn->norm, "norm", ENC);
     get_linear(&L, &tn->head, "head", ENC, tn->n_tags);
     free(L.e);
+    tn->owned = L.owned;
+    tn->n_owned = L.n_owned;
     if (L.failed) {
         serce_tn_free(tn);
         return NULL;
@@ -1708,6 +1790,7 @@ serce_tn *serce_tn_load(const char *path, char *err, size_t errlen) {
 
 void serce_tn_free(serce_tn *tn) {
     if (!tn) return;
+    serce_free_owned(tn->owned, tn->n_owned);
     free(tn->data);
     free(tn);
 }

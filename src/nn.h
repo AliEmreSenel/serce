@@ -9,11 +9,22 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__arm__) && !defined(SERCE_SCALAR_KERNEL)
-#define SERCE_SCALAR_KERNEL 1 /* GCC has no float vectors here (VFP, or NEON without -ffast-math); v8 below lives in memory */
+#if defined(__arm__) && !defined(__ARM_NEON) && !defined(SERCE_SCALAR_KERNEL)
+#define SERCE_SCALAR_KERNEL 1 /* VFP-only 32-bit ARM: GCC has no float vectors here; v8 below lives in memory */
+#endif
+#if defined(__arm__) && defined(__ARM_NEON) && !defined(SERCE_SCALAR_KERNEL)
+#define SERCE_ARMV7_NEON 1
+#include <arm_neon.h>
 #endif
 
-typedef struct { const float *w, *b; int in, out; } linear_t;  /* w: (in, out) */
+typedef struct {
+    const float *w, *b;
+    int in, out;
+    uint8_t qtype;      /* 0=FP32, 2=S8_COL, 3=S6_COL */
+    int out_pad;
+    const int8_t *qw;
+    const float *sw, *wcs;
+} linear_t;  /* w: (in, out) */
 typedef struct { const float *g, *b; int dim; } norm_t;
 typedef struct { const float *w, *b; int k, in, out; } conv_t;  /* w: (k, in, out) */
 typedef struct { const float *w, *b; int k, ch; } dwconv_t;     /* w: (k, ch) */
@@ -30,24 +41,32 @@ typedef struct {
     const char *name;
     size_t name_len;
     int ndim;
+    uint8_t dtype;
     uint32_t dims[4];
+    size_t raw_bytes;
+    unsigned char *raw;
     float *data;
 } entry_t;
 
 typedef struct {
     entry_t *e;
     uint32_t n;
+    void **owned;
+    uint32_t n_owned, cap_owned;
+    int quant_req, is_fast_tr;
     char *err;
     size_t errlen;
     int failed;
 } loader_t;
 
-static inline float *need4(loader_t *L, const char *name, int ndim, uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3) {
+#include "qnn.h"
+
+static inline entry_t *find_entry(loader_t *L, const char *name, int ndim, const uint32_t *want) {
     if (L->failed) return NULL;
-    uint32_t want[4] = {d0, d1, d2, d3};
+    const size_t nl = strlen(name);
     for (uint32_t i = 0; i < L->n; i++) {
-        const entry_t *e = &L->e[i];
-        if (e->name_len != strlen(name) || memcmp(e->name, name, e->name_len) != 0) continue;
+        entry_t *e = &L->e[i];
+        if (e->name_len != nl || memcmp(e->name, name, nl) != 0) continue;
         int ok = e->ndim == ndim;
         for (int d = 0; ok && d < ndim; d++) ok = e->dims[d] == want[d];
         if (!ok) {
@@ -55,11 +74,43 @@ static inline float *need4(loader_t *L, const char *name, int ndim, uint32_t d0,
             L->failed = 1;
             return NULL;
         }
-        return e->data;
+        return e;
     }
     snprintf(L->err, L->errlen, "weight file has no tensor %s", name);
     L->failed = 1;
     return NULL;
+}
+
+static inline size_t entry_count(const entry_t *e) {
+    size_t c = 1;
+    for (int d = 0; d < e->ndim; d++) c *= e->dims[d];
+    return c;
+}
+
+static inline float *entry_as_f32(loader_t *L, entry_t *e, const char *name) {
+    if (!e || L->failed) return NULL;
+    if (e->data) return e->data;
+    if (e->dtype == SERCE_DT_FP16) {
+        const size_t cnt = entry_count(e);
+        float *buf = serce_owned_alloc(L, sizeof(float) * cnt);
+        if (!buf) return NULL;
+        const uint16_t *src = (const uint16_t *)e->raw;
+        for (size_t i = 0; i < cnt; i++) {
+            uint16_t h;
+            memcpy(&h, src + i, 2);
+            buf[i] = serce_fp16_to_f32(h);
+        }
+        e->data = buf;
+        return buf;
+    }
+    snprintf(L->err, L->errlen, "tensor %s is quantized", name);
+    L->failed = 1;
+    return NULL;
+}
+
+static inline float *need4(loader_t *L, const char *name, int ndim, uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3) {
+    uint32_t want[4] = {d0, d1, d2, d3};
+    return entry_as_f32(L, find_entry(L, name, ndim, want), name);
 }
 
 static inline float *need(loader_t *L, const char *name, int ndim, uint32_t d0, uint32_t d1, uint32_t d2) {
@@ -109,16 +160,46 @@ static inline int pack_w_inplace(float *w, int in, int out) {
 static inline void get_linear(loader_t *L, linear_t *l, const char *p, int in, int out) {
     char n[96];
     snprintf(n, sizeof n, "%s.w", p);
-    float *w = need(L, n, 2, in, out, 0);
-    if (!L->failed && w && pack_w_inplace(w, in, out) != 0) {
-        snprintf(L->err, L->errlen, "out of memory");
-        L->failed = 1;
-    }
-    l->w = w;
-    snprintf(n, sizeof n, "%s.b", p);
-    l->b = need(L, n, 1, out, 0, 0);
+    uint32_t want[2] = {(uint32_t)in, (uint32_t)out};
+    entry_t *e = find_entry(L, n, 2, want);
+    memset(l, 0, sizeof *l);
     l->in = in;
     l->out = out;
+    if (!L->failed && e) {
+        if (e->dtype == SERCE_DT_S8_COL || e->dtype == SERCE_DT_S6_COL) {
+            const size_t cnt = (size_t)in * (size_t)out;
+            const size_t data_bytes = e->dtype == SERCE_DT_S8_COL ? cnt : (cnt * 6 + 7) / 8;
+            int8_t *wq = malloc(cnt);
+            float *sw = malloc(sizeof(float) * (size_t)out);
+            if (!wq || !sw) {
+                free(wq);
+                free(sw);
+                snprintf(L->err, L->errlen, "out of memory");
+                L->failed = 1;
+            } else {
+                if (e->dtype == SERCE_DT_S8_COL) memcpy(wq, e->raw, cnt);
+                else serce_unpack_u6_to_s8(e->raw, cnt, wq);
+                memcpy(sw, e->raw + data_bytes, sizeof(float) * (size_t)out);
+                serce_pack_q_matrix(L, wq, sw, in, out, e->dtype, l);
+                free(wq);
+                free(sw);
+            }
+        } else {
+            float *w = entry_as_f32(L, e, n);
+            const uint8_t qpol = L->quant_req ? serce_quant_policy(p, in, out, L->is_fast_tr) : SERCE_DT_FP32;
+            if (!L->failed && w && qpol != SERCE_DT_FP32) {
+                serce_quantize_and_pack(L, w, in, out, qpol, l);
+            } else if (!L->failed && w) {
+                if (pack_w_inplace(w, in, out) != 0) {
+                    snprintf(L->err, L->errlen, "out of memory");
+                    L->failed = 1;
+                }
+                l->w = w;
+            }
+        }
+    }
+    snprintf(n, sizeof n, "%s.b", p);
+    l->b = need(L, n, 1, out, 0, 0);
 }
 
 static inline void get_norm(loader_t *L, norm_t *x, const char *p, int dim) {
@@ -177,7 +258,12 @@ static inline void get_enc_block(loader_t *L, enc_block_t *b, const char *p, int
 }
 
 static inline int parse_entries(loader_t *L, unsigned char *buf, size_t len) {
-    if (len < 12 || memcmp(buf, "SERCEW01", 8) != 0) {
+    if (len < 12) {
+        snprintf(L->err, L->errlen, "not a Serce weight file (bad magic)");
+        return -1;
+    }
+    const int is_v2 = memcmp(buf, "SERCEW02", 8) == 0;
+    if (!is_v2 && memcmp(buf, "SERCEW01", 8) != 0) {
         snprintf(L->err, L->errlen, "not a Serce weight file (bad magic)");
         return -1;
     }
@@ -193,12 +279,13 @@ static inline int parse_entries(loader_t *L, unsigned char *buf, size_t len) {
         if (len - pos < 2) goto truncated;
         memcpy(&nl, buf + pos, 2);
         pos += 2;
-        if (len - pos < (size_t)nl + 1) goto truncated;
+        if (len - pos < (size_t)nl + 1 + (size_t)is_v2) goto truncated;
         e->name = (const char *)buf + pos;
         e->name_len = nl;
         pos += nl;
         e->ndim = buf[pos++];
-        if (e->ndim < 1 || e->ndim > 4 || len - pos < 4u * e->ndim) goto truncated;
+        e->dtype = is_v2 ? buf[pos++] : SERCE_DT_FP32;
+        if (e->ndim < 1 || e->ndim > 4 || e->dtype > SERCE_DT_S6_COL || len - pos < 4u * e->ndim) goto truncated;
         size_t count = 1;
         for (int d = 0; d < e->ndim; d++) {
             memcpy(&e->dims[d], buf + pos, 4);
@@ -209,9 +296,24 @@ static inline int parse_entries(loader_t *L, unsigned char *buf, size_t len) {
         size_t pad = (4 - (pos & 3)) & 3;
         if (pad > len - pos) goto truncated;
         pos += pad;
-        if (count > (len - pos) / 4) goto truncated;
-        e->data = (float *)(buf + pos);
-        pos += count * 4;
+        size_t raw_bytes = 0;
+        if (e->dtype == SERCE_DT_FP32) {
+            if (count > (len - pos) / 4) goto truncated;
+            raw_bytes = count * 4;
+        } else if (e->dtype == SERCE_DT_FP16) {
+            if (count > (len - pos) / 2) goto truncated;
+            raw_bytes = count * 2;
+        } else {
+            if (e->ndim < 2) goto truncated;
+            const size_t out_dim = e->dims[e->ndim - 1];
+            const size_t data_bytes = e->dtype == SERCE_DT_S8_COL ? count : ((count > (SIZE_MAX - 7) / 6) ? SIZE_MAX : (count * 6 + 7) / 8);
+            if (data_bytes > len - pos || out_dim > (len - pos - data_bytes) / 4) goto truncated;
+            raw_bytes = data_bytes + out_dim * 4;
+        }
+        e->raw = buf + pos;
+        e->raw_bytes = raw_bytes;
+        e->data = e->dtype == SERCE_DT_FP32 ? (float *)(buf + pos) : NULL;
+        pos += raw_bytes;
     }
     return 0;
 truncated:
@@ -529,6 +631,32 @@ static inline float hmax_vec(serce_vec_t v) {
 #endif
 }
 
+#if defined(SERCE_ARMV7_NEON)
+static inline float max_f32(const float *p, int n) {
+    if (n <= 0) return -INFINITY;
+    int i = 0;
+    float best = -INFINITY;
+    if (n >= 4) {
+        float32x4_t mv = vld1q_f32(p);
+        for (i = 4; i + 4 <= n; i += 4) mv = vmaxq_f32(mv, vld1q_f32(p + i));
+        const float32x2_t m2 = vmax_f32(vget_low_f32(mv), vget_high_f32(mv));
+        best = vget_lane_f32(vpmax_f32(m2, m2), 0);
+    }
+    for (; i < n; i++)
+        if (p[i] > best) best = p[i];
+    return best;
+}
+
+static inline float sum_f32(const float *p, int n) {
+    float32x4_t sv = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 4 <= n; i += 4) sv = vaddq_f32(sv, vld1q_f32(p + i));
+    const float32x2_t s2 = vadd_f32(vget_low_f32(sv), vget_high_f32(sv));
+    float s = vget_lane_f32(vpadd_f32(s2, s2), 0);
+    for (; i < n; i++) s += p[i];
+    return s;
+}
+#else
 static inline float max_f32(const float *p, int n) {
     if (n <= 0) return -INFINITY;
     int i = 0;
@@ -554,6 +682,7 @@ static inline float sum_f32(const float *p, int n) {
     for (; i < n; i++) s += p[i];
     return s;
 }
+#endif
 
 /* Packed GEMM micro-kernel over `rows` (1..6) rows of unpacked x and contiguous panel w (in x wide*VW). */
 #define MUL_PANEL_DIR(name, vec, wide)                                                                                         \
@@ -627,6 +756,97 @@ static inline float sum_f32(const float *p, int n) {
 #define SERCE_MAIN_WIDE 2
 #endif
 
+#if defined(SERCE_ARMV7_NEON)
+/* Explicit ARMv7 NEON FP32 micro-kernels (GCC ignores vector_size(16) without -ffast-math). */
+static inline __attribute__((always_inline)) void mul_dir_main(const float *restrict x, int x_stride, const float *restrict wp,
+                                                               int n, float *restrict y, int out, int rows,
+                                                               const float *restrict init, int init_zero) {
+    float32x4_t s[6][2];
+    if (init) {
+        const float32x4_t b0 = vld1q_f32(init), b1 = vld1q_f32(init + 4);
+        for (int r = 0; r < rows; r++) s[r][0] = b0, s[r][1] = b1;
+    } else if (init_zero) {
+        const float32x4_t z = vdupq_n_f32(0.0f);
+        for (int r = 0; r < rows; r++) s[r][0] = z, s[r][1] = z;
+    } else {
+        for (int r = 0; r < rows; r++) {
+            const float *yr = y + (size_t)r * out;
+            s[r][0] = vld1q_f32(yr), s[r][1] = vld1q_f32(yr + 4);
+        }
+    }
+    for (int i = 0; i < n; i++, wp += 8) {
+        const float32x4_t w0 = vld1q_f32(wp), w1 = vld1q_f32(wp + 4);
+        for (int r = 0; r < rows; r++) {
+            const float32x2_t xv = vld1_dup_f32(x + (size_t)r * x_stride + i);
+            s[r][0] = vmlaq_lane_f32(s[r][0], w0, xv, 0);
+            s[r][1] = vmlaq_lane_f32(s[r][1], w1, xv, 0);
+        }
+    }
+    for (int r = 0; r < rows; r++) {
+        float *yr = y + (size_t)r * out;
+        vst1q_f32(yr, s[r][0]);
+        vst1q_f32(yr + 4, s[r][1]);
+    }
+}
+
+static inline __attribute__((always_inline)) void gemv_main(const float *restrict x, const float *restrict wp, int in,
+                                                            float *restrict y, const float *restrict init, int init_zero) {
+    float32x4_t s00 = init ? vld1q_f32(init) : (init_zero ? vdupq_n_f32(0.0f) : vld1q_f32(y));
+    float32x4_t s01 = init ? vld1q_f32(init + 4) : (init_zero ? vdupq_n_f32(0.0f) : vld1q_f32(y + 4));
+    float32x4_t s10 = vdupq_n_f32(0.0f), s11 = s10, s20 = s10, s21 = s10, s30 = s10, s31 = s10;
+    int i = 0;
+    for (; i + 4 <= in; i += 4, wp += 32) {
+        const float32x2_t x0 = vld1_dup_f32(x + i), x1 = vld1_dup_f32(x + i + 1);
+        const float32x2_t x2 = vld1_dup_f32(x + i + 2), x3 = vld1_dup_f32(x + i + 3);
+        s00 = vmlaq_lane_f32(s00, vld1q_f32(wp + 0), x0, 0);  s01 = vmlaq_lane_f32(s01, vld1q_f32(wp + 4), x0, 0);
+        s10 = vmlaq_lane_f32(s10, vld1q_f32(wp + 8), x1, 0);  s11 = vmlaq_lane_f32(s11, vld1q_f32(wp + 12), x1, 0);
+        s20 = vmlaq_lane_f32(s20, vld1q_f32(wp + 16), x2, 0); s21 = vmlaq_lane_f32(s21, vld1q_f32(wp + 20), x2, 0);
+        s30 = vmlaq_lane_f32(s30, vld1q_f32(wp + 24), x3, 0); s31 = vmlaq_lane_f32(s31, vld1q_f32(wp + 28), x3, 0);
+    }
+    for (; i < in; i++, wp += 8) {
+        const float32x2_t x0 = vld1_dup_f32(x + i);
+        s00 = vmlaq_lane_f32(s00, vld1q_f32(wp), x0, 0);
+        s01 = vmlaq_lane_f32(s01, vld1q_f32(wp + 4), x0, 0);
+    }
+    vst1q_f32(y, vaddq_f32(vaddq_f32(s00, s10), vaddq_f32(s20, s30)));
+    vst1q_f32(y + 4, vaddq_f32(vaddq_f32(s01, s11), vaddq_f32(s21, s31)));
+}
+
+static inline __attribute__((always_inline)) void mul_dir_w4(const float *restrict x, int x_stride, const float *restrict wp,
+                                                             int n, float *restrict y, int out, int rows,
+                                                             const float *restrict init, int init_zero) {
+    float32x4_t s[6];
+    if (init) {
+        const float32x4_t b0 = vld1q_f32(init);
+        for (int r = 0; r < rows; r++) s[r] = b0;
+    } else if (init_zero) {
+        const float32x4_t z = vdupq_n_f32(0.0f);
+        for (int r = 0; r < rows; r++) s[r] = z;
+    } else {
+        for (int r = 0; r < rows; r++) s[r] = vld1q_f32(y + (size_t)r * out);
+    }
+    for (int i = 0; i < n; i++, wp += 4) {
+        const float32x4_t w0 = vld1q_f32(wp);
+        for (int r = 0; r < rows; r++) s[r] = vmlaq_lane_f32(s[r], w0, vld1_dup_f32(x + (size_t)r * x_stride + i), 0);
+    }
+    for (int r = 0; r < rows; r++) vst1q_f32(y + (size_t)r * out, s[r]);
+}
+
+static inline __attribute__((always_inline)) void gemv_w4(const float *restrict x, const float *restrict wp, int in,
+                                                          float *restrict y, const float *restrict init, int init_zero) {
+    float32x4_t s0 = init ? vld1q_f32(init) : (init_zero ? vdupq_n_f32(0.0f) : vld1q_f32(y));
+    float32x4_t s1 = vdupq_n_f32(0.0f), s2 = s1, s3 = s1;
+    int i = 0;
+    for (; i + 4 <= in; i += 4, wp += 16) {
+        s0 = vmlaq_lane_f32(s0, vld1q_f32(wp + 0), vld1_dup_f32(x + i), 0);
+        s1 = vmlaq_lane_f32(s1, vld1q_f32(wp + 4), vld1_dup_f32(x + i + 1), 0);
+        s2 = vmlaq_lane_f32(s2, vld1q_f32(wp + 8), vld1_dup_f32(x + i + 2), 0);
+        s3 = vmlaq_lane_f32(s3, vld1q_f32(wp + 12), vld1_dup_f32(x + i + 3), 0);
+    }
+    for (; i < in; i++, wp += 4) s0 = vmlaq_lane_f32(s0, vld1q_f32(wp), vld1_dup_f32(x + i), 0);
+    vst1q_f32(y, vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+}
+#else
 MUL_PANEL_DIR(mul_dir_main, serce_vec_t, SERCE_MAIN_WIDE)
 GEMV_PANEL(gemv_main, serce_vec_t, SERCE_MAIN_WIDE)
 #if SERCE_PACK_W == 16
@@ -636,6 +856,7 @@ GEMV_PANEL(gemv_w8, serce_vec_t, SERCE_W8_WIDE)
 #endif
 MUL_PANEL_DIR(mul_dir_w4, v4, 1)
 GEMV_PANEL(gemv_w4, v4, 1)
+#endif
 #undef MUL_PANEL_DIR
 #undef GEMV_PANEL
 
@@ -820,6 +1041,10 @@ static inline void linear_add_slice(const linear_t *l, int i0, int n, const floa
 }
 
 static inline void linear(const linear_t *l, const float *x, int T, float *y) {
+    if (l->qtype) {
+        serce_linear_q_dispatch(l, x, T, y, l->b, 0);
+        return;
+    }
     linear_packed_add(l->w, l->in, 0, l->in, l->out, x, T, y, l->b, 0);
 }
 
@@ -852,6 +1077,34 @@ static inline void layer_norm(const norm_t *n, const float *x, int T, float *y) 
         }
         const float inv = 1.0f / sqrtf(((v0 + v1) + (v2 + v3)) * inv_dim + 1e-5f);
         for (c = 0; c < dim; c++) yt[c] = (xt[c] - mean) * inv * n->g[c] + n->b[c];
+    }
+#elif defined(SERCE_ARMV7_NEON)
+    const int dim = n->dim;
+    const float inv_dim = 1.0f / (float)dim;
+    for (int t = 0; t < T; t++) {
+        const float *xt = x + (size_t)t * dim;
+        float *yt = y + (size_t)t * dim;
+        float mean = sum_f32(xt, dim) * inv_dim;
+        const float32x4_t vm = vdupq_n_f32(mean);
+        float32x4_t vs = vdupq_n_f32(0.0f);
+        int c = 0;
+        for (; c + 4 <= dim; c += 4) {
+            const float32x4_t d = vsubq_f32(vld1q_f32(xt + c), vm);
+            vs = vmlaq_f32(vs, d, d);
+        }
+        const float32x2_t v2 = vadd_f32(vget_low_f32(vs), vget_high_f32(vs));
+        float var = vget_lane_f32(vpadd_f32(v2, v2), 0);
+        for (; c < dim; c++) {
+            const float d = xt[c] - mean;
+            var += d * d;
+        }
+        const float inv = 1.0f / sqrtf(var * inv_dim + 1e-5f);
+        const float32x4_t vinv = vdupq_n_f32(inv);
+        for (c = 0; c + 4 <= dim; c += 4) {
+            const float32x4_t d = vsubq_f32(vld1q_f32(xt + c), vm);
+            vst1q_f32(yt + c, vmlaq_f32(vld1q_f32(n->b + c), d, vmulq_f32(vinv, vld1q_f32(n->g + c))));
+        }
+        for (; c < dim; c++) yt[c] = (xt[c] - mean) * inv * n->g[c] + n->b[c];
     }
 #else
     const int dim = n->dim;
@@ -1012,6 +1265,41 @@ static inline float softplus_nn(float x) { /* within 2e-5; zero log1pf/expf */
 /* Pure-FMA branchless GELU: ReLU(x) - t * Q_deg5(t)^8 (max err 1.88e-6); zero divisions, zero int ops, vectorizes cleanly. */
 static inline void gelu_fast(float *x, size_t n) {
     const float C = 5.199999809f;
+#if defined(SERCE_ARMV7_NEON)
+    const float32x4_t vc = vdupq_n_f32(C), vz = vdupq_n_f32(0.0f);
+    const float32x4_t c5 = vdupq_n_f32(-1.926894765e-04f), c4 = vdupq_n_f32(1.953326166e-03f);
+    const float32x4_t c3 = vdupq_n_f32(-1.146942843e-03f), c2 = vdupq_n_f32(-3.167298064e-02f);
+    const float32x4_t c1 = vdupq_n_f32(-9.151717275e-02f), c0 = vdupq_n_f32(9.170081019e-01f);
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t xi = vld1q_f32(x + i);
+        const float32x4_t t = vminq_f32(vabsq_f32(xi), vc);
+        const float32x4_t relu = vmaxq_f32(xi, vz);
+        float32x4_t q = vmlaq_f32(c4, c5, t);
+        q = vmlaq_f32(c3, q, t);
+        q = vmlaq_f32(c2, q, t);
+        q = vmlaq_f32(c1, q, t);
+        q = vmlaq_f32(c0, q, t);
+        q = vmulq_f32(q, q);
+        q = vmulq_f32(q, q);
+        q = vmulq_f32(q, q);
+        vst1q_f32(x + i, vmlsq_f32(relu, q, t));
+    }
+    for (; i < n; i++) {
+        const float xi = x[i], a = fabsf(xi);
+        const float t = a < C ? a : C;
+        const float relu = xi > 0.0f ? xi : 0.0f;
+        float q = -1.926894765e-04f * t + 1.953326166e-03f;
+        q = q * t + -1.146942843e-03f;
+        q = q * t + -3.167298064e-02f;
+        q = q * t + -9.151717275e-02f;
+        q = q * t + 9.170081019e-01f;
+        q *= q;
+        q *= q;
+        q *= q;
+        x[i] = relu - q * t;
+    }
+#else
     for (size_t i = 0; i < n; i++) {
         const float xi = x[i], a = fabsf(xi);
         const float t = a < C ? a : C;
@@ -1026,6 +1314,7 @@ static inline void gelu_fast(float *x, size_t n) {
         q *= q;
         x[i] = relu - q * t;
     }
+#endif
 }
 
 static inline void gelu_all(float *x, size_t n) { gelu_fast(x, n); }
@@ -1061,6 +1350,8 @@ static inline void add(float *x, const float *y, size_t n) {
         serce_add_vfpvec(x, y, n);
         i = n & ~(size_t)7;
     }
+#elif defined(SERCE_ARMV7_NEON)
+    for (; i + 4 <= n; i += 4) vst1q_f32(x + i, vaddq_f32(vld1q_f32(x + i), vld1q_f32(y + i)));
 #endif
     for (; i < n; i++) x[i] += y[i];
 }
@@ -1077,6 +1368,15 @@ static inline void add_gated_rows(float *y, const float *x, const float *d, cons
                     y[(size_t)f * ch + c] = x[(size_t)f * ch + c] + g[c] * d[(size_t)f * ch + c];
         return;
     }
+#elif defined(SERCE_ARMV7_NEON)
+    for (int f = 0; f < F; f++) {
+        float *yf = y + (size_t)f * ch;
+        const float *xf = x + (size_t)f * ch, *df = d + (size_t)f * ch;
+        int c = 0;
+        for (; c + 4 <= ch; c += 4) vst1q_f32(yf + c, vmlaq_f32(vld1q_f32(xf + c), vld1q_f32(df + c), vld1q_f32(g + c)));
+        for (; c < ch; c++) yf[c] = xf[c] + g[c] * df[c];
+    }
+    return;
 #endif
     for (int f = 0; f < F; f++)
         for (int c = 0; c < ch; c++) y[(size_t)f * ch + c] = x[(size_t)f * ch + c] + g[c] * d[(size_t)f * ch + c];
@@ -1108,6 +1408,45 @@ static inline void dwconv_dil(const dwconv_t *c, const float *x, int T, int pad,
             for (; ch < C; ch++) {
                 float a = c->b[ch];
                 for (int j = 0; j < K; j++) a += c->w[(size_t)j * C + ch] * x[(size_t)(t + j * dilation - pad) * C + ch];
+                yt[ch] = a;
+            }
+        } else {
+            memcpy(yt, c->b, sizeof(float) * C);
+            for (int j = 0; j < K; j++) {
+                const int s = t + j * dilation - pad;
+                if (s < 0 || s >= T) continue;
+                const float *w = c->w + (size_t)j * C, *xs = x + (size_t)s * C;
+                for (int ch = 0; ch < C; ch++) yt[ch] += w[ch] * xs[ch];
+            }
+        }
+    }
+#elif defined(SERCE_ARMV7_NEON)
+    const int K = c->k, C = c->ch, hi = T - (K - 1) * dilation + pad;
+    const size_t x_step = (size_t)dilation * C;
+    for (int t = 0; t < T; t++) {
+        float *yt = y + (size_t)t * C;
+        if (t >= pad && t < hi) {
+            const float *xp0 = x + (size_t)(t - pad) * C;
+            int ch = 0;
+            for (; ch + 8 <= C; ch += 8) {
+                float32x4_t a0 = vld1q_f32(c->b + ch), a1 = vld1q_f32(c->b + ch + 4);
+                const float *wp = c->w + ch, *xp = xp0 + ch;
+                for (int j = 0; j < K; j++, wp += C, xp += x_step) {
+                    a0 = vmlaq_f32(a0, vld1q_f32(wp), vld1q_f32(xp));
+                    a1 = vmlaq_f32(a1, vld1q_f32(wp + 4), vld1q_f32(xp + 4));
+                }
+                vst1q_f32(yt + ch, a0);
+                vst1q_f32(yt + ch + 4, a1);
+            }
+            for (; ch + 4 <= C; ch += 4) {
+                float32x4_t a0 = vld1q_f32(c->b + ch);
+                const float *wp = c->w + ch, *xp = xp0 + ch;
+                for (int j = 0; j < K; j++, wp += C, xp += x_step) a0 = vmlaq_f32(a0, vld1q_f32(wp), vld1q_f32(xp));
+                vst1q_f32(yt + ch, a0);
+            }
+            for (; ch < C; ch++) {
+                float a = c->b[ch];
+                for (int j = 0; j < K; j++) a += c->w[(size_t)j * C + ch] * xp0[(size_t)j * x_step + ch];
                 yt[ch] = a;
             }
         } else {
@@ -1211,6 +1550,43 @@ static inline void adaln_norm(const float *x, int T, int dim, const float *shift
         }
         const float inv = 1.0f / sqrtf(((v0 + v1) + (v2 + v3)) * inv_dim + 1e-5f);
         for (c = 0; c < dim; c++) yt[c] = (xt[c] - mean) * inv * (1.0f + scale[c]) + shift[c];
+    }
+#elif defined(SERCE_ARMV7_NEON)
+    float g_buf[256];
+    const float *g_eff = NULL;
+    if (dim <= 256) {
+        for (int c = 0; c < dim; c++) g_buf[c] = 1.0f + scale[c];
+        g_eff = g_buf;
+    }
+    const float inv_dim = 1.0f / (float)dim;
+    for (int t = 0; t < T; t++) {
+        const float *xt = x + (size_t)t * dim;
+        float *yt = y + (size_t)t * dim;
+        float mean = sum_f32(xt, dim) * inv_dim;
+        const float32x4_t vm = vdupq_n_f32(mean);
+        float32x4_t vs = vdupq_n_f32(0.0f);
+        int c = 0;
+        for (; c + 4 <= dim; c += 4) {
+            const float32x4_t d = vsubq_f32(vld1q_f32(xt + c), vm);
+            vs = vmlaq_f32(vs, d, d);
+        }
+        const float32x2_t v2 = vadd_f32(vget_low_f32(vs), vget_high_f32(vs));
+        float var = vget_lane_f32(vpadd_f32(v2, v2), 0);
+        for (; c < dim; c++) {
+            const float d = xt[c] - mean;
+            var += d * d;
+        }
+        const float inv = 1.0f / sqrtf(var * inv_dim + 1e-5f);
+        if (g_eff) {
+            const float32x4_t vinv = vdupq_n_f32(inv);
+            for (c = 0; c + 4 <= dim; c += 4) {
+                const float32x4_t d = vsubq_f32(vld1q_f32(xt + c), vm);
+                vst1q_f32(yt + c, vmlaq_f32(vld1q_f32(shift + c), d, vmulq_f32(vinv, vld1q_f32(g_eff + c))));
+            }
+            for (; c < dim; c++) yt[c] = (xt[c] - mean) * inv * g_eff[c] + shift[c];
+        } else {
+            for (c = 0; c < dim; c++) yt[c] = (xt[c] - mean) * inv * (1.0f + scale[c]) + shift[c];
+        }
     }
 #else
     float g_buf[256];

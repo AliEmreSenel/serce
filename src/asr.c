@@ -42,6 +42,8 @@ typedef struct { /* LoopedSWADecoderBlock without FiLM, its LoRA merged per loop
 
 struct serce_asr {
     unsigned char *data; /* the weight file; every tensor points into it */
+    void **owned;
+    uint32_t n_owned;
     const float *mel_fb, *window, *sub1_w, *sub1_b, *sub2_w, *sub2_b, *embed;
     int mel_idx[N_BINS][2], mel_sparse;
     float mel_w[N_BINS][2];
@@ -90,6 +92,10 @@ serce_asr *serce_asr_load(const char *path, char *err, size_t errlen) {
     }
     fclose(f);
     if (!a) return NULL;
+    {
+        const char *qe = getenv("SERCE_QUANT");
+        L.quant_req = (qe && qe[0] == '1');
+    }
     a->d = 144, a->heads = 6, a->ffn = 576, a->loops = 5, a->pred_dim = 96, a->pred_loops = 2;
     a->vocab = TR_VOCAB, a->inter_bottle = 0, a->has_bridge = 0;
     if (!L.failed && has_tensor(&L, "asr.cfg")) {
@@ -182,6 +188,8 @@ serce_asr *serce_asr_load(const char *path, char *err, size_t errlen) {
     get_linear(&L, &a->pred_proj, "tr.pred_proj", a->pred_dim, a->pred_dim);
     get_linear(&L, &a->tr_out, "tr.out", a->pred_dim, a->vocab);
     free(L.e);
+    a->owned = L.owned;
+    a->n_owned = L.n_owned;
     if (L.failed) return serce_asr_free(a), NULL;
     float *frame = fftwf_malloc(sizeof(float) * N_FFT);
     fftwf_complex *spec = fftwf_malloc(sizeof(float) * 2 * N_BINS);
@@ -195,6 +203,7 @@ void serce_asr_free(serce_asr *a) {
     if (!a) return;
     if (a->fft) fftwf_destroy_plan(a->fft);
     free(a->bpe_buf);
+    serce_free_owned(a->owned, a->n_owned);
     free(a->data);
     free(a);
 }

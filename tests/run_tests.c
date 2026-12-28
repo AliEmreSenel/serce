@@ -12,6 +12,7 @@
 #include <cjson/cJSON.h>
 #include "asr.h"
 #include "engine.h"
+#include "nn.h"
 
 static int failures, checks;
 
@@ -462,6 +463,131 @@ static void test_roundtrip(const char *tts_weights, const char *asr_weights) {
     serce_engine_close(e);
 }
 
+static void test_quant(void) {
+    CHECK(fabsf(serce_fp16_to_f32(0x0000u) - 0.0f) < 1e-10f, "fp16 +0");
+    CHECK(fabsf(serce_fp16_to_f32(0x3c00u) - 1.0f) < 1e-10f, "fp16 1.0");
+    CHECK(fabsf(serce_fp16_to_f32(0xc100u) - (-2.5f)) < 1e-10f, "fp16 -2.5");
+    CHECK(fabsf(serce_fp16_to_f32(0x0001u) - 5.960464e-8f) < 1e-10f, "fp16 min subnormal");
+
+    static const int8_t vals[11] = {-31, -16, -1, 0, 1, 7, 15, 31, -30, 12, 30};
+    unsigned char packed[9] = {0};
+    for (int i = 0; i < 11; i++) {
+        const unsigned u = (unsigned)((int)vals[i] + 31);
+        const int bit_pos = i * 6;
+        const int bi = bit_pos >> 3, sh = bit_pos & 7;
+        packed[bi] |= (unsigned char)((u << sh) & 0xffu);
+        if (sh > 2) packed[bi + 1] |= (unsigned char)((u >> (8 - sh)) & 0xffu);
+    }
+    int8_t got[11] = {0};
+    serce_unpack_u6_to_s8(packed, 11, got);
+    for (int i = 0; i < 11; i++) CHECK(got[i] == vals[i], "unpack u6[%d]: got %d want %d", i, got[i], vals[i]);
+
+    static const int shapes[5][4] = {
+        {1, 124, 372, SERCE_DT_S8_COL},
+        {7, 124, 372, SERCE_DT_S8_COL},
+        {9, 96, 192, SERCE_DT_S6_COL},
+        {27, 210, 35, SERCE_DT_S6_COL},
+        {6, 65, 35, SERCE_DT_S8_COL},
+    };
+    uint32_t st = 12345u;
+    for (int s = 0; s < 5; s++) {
+        const int T = shapes[s][0], in = shapes[s][1], out = shapes[s][2], qt = shapes[s][3];
+        const int qmax = qt == SERCE_DT_S6_COL ? 31 : 127;
+        int8_t *wq = malloc((size_t)in * (size_t)out);
+        float *sw = malloc(sizeof(float) * (size_t)out), *b = malloc(sizeof(float) * (size_t)out);
+        float *x = malloc(sizeof(float) * (size_t)T * (size_t)in);
+        float *y = malloc(sizeof(float) * (size_t)T * (size_t)out), *yr = malloc(sizeof(float) * (size_t)T * (size_t)out);
+        uint8_t *xq = malloc((size_t)in);
+        CHECK(wq && sw && b && x && y && yr && xq, "test_quant alloc shape %d", s);
+        if (!wq || !sw || !b || !x || !y || !yr || !xq) {
+            free(wq), free(sw), free(b), free(x), free(y), free(yr), free(xq);
+            continue;
+        }
+        for (int i = 0; i < in * out; i++) {
+            st = st * 1664525u + 1013904223u;
+            wq[i] = (int8_t)((int)(st % (unsigned)(2 * qmax + 1)) - qmax);
+        }
+        for (int o = 0; o < out; o++) {
+            st = st * 1664525u + 1013904223u;
+            sw[o] = 0.001f + (float)(st & 255u) * 0.0001f;
+            b[o] = ((float)((int)((st >> 8) & 255u) - 128)) * 0.01f;
+        }
+        for (int i = 0; i < T * in; i++) {
+            st = st * 1664525u + 1013904223u;
+            x[i] = ((float)((int)((st >> 8) & 1023u) - 512)) * 0.005f;
+        }
+        char err[64] = {0};
+        loader_t L = {0};
+        L.err = err;
+        L.errlen = sizeof err;
+        linear_t l = {0};
+        CHECK(serce_pack_q_matrix(&L, wq, sw, in, out, (uint8_t)qt, &l) == 0, "pack q shape %d", s);
+        l.b = b;
+        for (int mode = 0; mode < 2; mode++) {
+            for (int i = 0; i < T * out; i++) y[i] = yr[i] = (float)(i % 17) * 0.1f;
+            const float *bias = mode == 0 ? b : NULL;
+            serce_linear_q_dispatch(&l, x, T, y, bias, mode);
+            for (int t = 0; t < T; t++) {
+                const float *xr = x + (size_t)t * (size_t)in;
+#if defined(__AVX2__) || defined(__SSSE3__)
+                float mn = xr[0], mx = xr[0];
+                for (int i = 1; i < in; i++) {
+                    if (xr[i] < mn) mn = xr[i];
+                    if (xr[i] > mx) mx = xr[i];
+                }
+                const float range = mx - mn;
+                const float sx = range > 1e-12f ? range / 127.0f : 0.0f;
+                const float inv = range > 1e-12f ? 127.0f / range : 0.0f;
+                for (int i = 0; i < in; i++) {
+                    const int q = (int)lrintf((xr[i] - mn) * inv);
+                    xq[i] = (uint8_t)(q < 0 ? 0 : (q > 127 ? 127 : q));
+                }
+                for (int o = 0; o < out; o++) {
+                    int32_t acc = 0, cs = 0;
+                    for (int i = 0; i < in; i++) {
+                        acc += (int32_t)xq[i] * (int32_t)wq[(size_t)i * (size_t)out + (size_t)o];
+                        cs += wq[(size_t)i * (size_t)out + (size_t)o];
+                    }
+                    const float base = bias ? bias[o] : yr[(size_t)t * (size_t)out + (size_t)o];
+                    yr[(size_t)t * (size_t)out + (size_t)o] = base + mn * (sw[o] * (float)cs) + (sx * sw[o]) * (float)acc;
+                }
+#else
+                float amax = 1e-12f;
+                for (int i = 0; i < in; i++) {
+                    const float v = fabsf(xr[i]);
+                    if (v > amax) amax = v;
+                }
+                const float sx = amax / 127.0f, inv = 127.0f / amax;
+                for (int i = 0; i < in; i++) {
+                    const float v = xr[i] * inv;
+#if defined(__aarch64__) || defined(SERCE_ARMV7_NEON) || SERCE_ARMV6_SMLAD
+                    int q = (int)(v + (v >= 0.0f ? 0.5f : -0.5f));
+#else
+                    int q = (int)lrintf(v);
+#endif
+                    xq[i] = (uint8_t)(int8_t)(q > 127 ? 127 : (q < -127 ? -127 : q));
+                }
+                for (int o = 0; o < out; o++) {
+                    int32_t acc = 0;
+                    for (int i = 0; i < in; i++)
+                        acc += (int32_t)(int8_t)xq[i] * (int32_t)wq[(size_t)i * (size_t)out + (size_t)o];
+                    const float base = bias ? bias[o] : yr[(size_t)t * (size_t)out + (size_t)o];
+                    yr[(size_t)t * (size_t)out + (size_t)o] = base + (sx * sw[o]) * (float)acc;
+                }
+#endif
+            }
+            float maxe = 0.0f;
+            for (int i = 0; i < T * out; i++) {
+                const float e = fabsf(y[i] - yr[i]);
+                if (e > maxe) maxe = e;
+            }
+            CHECK(maxe < 1e-3f, "qgemm shape %d (%dx%dx%d qt=%d mode=%d): maxe=%g", s, T, in, out, qt, mode, maxe);
+        }
+        serce_free_owned(L.owned, L.n_owned);
+        free(wq), free(sw), free(b), free(x), free(y), free(yr), free(xq);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc > 2 && !strcmp(argv[1], "--bilingual")) {
         test_parity(argv[2], "tests/parity_bi");
@@ -479,6 +605,7 @@ int main(int argc, char **argv) {
     test_audio(g);
     cJSON_Delete(g), free(js);
     test_edge_cases(NULL);
+    test_quant();
     printf("%d/%d checks passed\n", checks - failures, checks);
     return failures != 0;
 }

@@ -33,6 +33,7 @@ static const char USAGE[] =
     "         Downloads model files from Hugging Face (default: " SERCE_DEFAULT_REPO ").\n"
     "Options:\n"
     "      --fast           the fast Turkish-only model instead of the bilingual one (over 10x faster, own voices)\n"
+    "      --quant          quantize eligible layers on load (W6A7/W8A7, faster on CPUs with integer SIMD/SMLAD)\n"
     "  -m, --model FILE     TTS weights ($SERCE_MODEL, else searches ./models, ., $SERCE_MODEL_DIR,\n"
     "                       ~/.cache/serce/models; auto-downloads from Hugging Face if missing)\n"
     "  -a, --asr FILE       ASR weights ($SERCE_ASR, else serce-asr.weights next to model or in cache)\n"
@@ -54,7 +55,7 @@ static const char USAGE[] =
 typedef struct {
     const char *model, *voices, *voice, *file, *out, *format, *host, *asr, *repo, *dir, *cors;
     double speed, pitch_temp, rhythm_temp; /* temperatures: negative = model default */
-    int port, seeded, steady_switches, word_gap_ms, no_asr, force, fast;
+    int port, seeded, steady_switches, word_gap_ms, no_asr, force, fast, quant;
     size_t max_chars;
     uint64_t seed;
 } opts;
@@ -240,14 +241,14 @@ int main(int argc, char **argv) {
         return fprintf(stderr, "unknown command '%s'\n\n%s", cmd, USAGE), 2;
     opts o = {.voice = "default", .host = "127.0.0.1", .speed = 1.0, .pitch_temp = -1, .rhythm_temp = -1,
               .port = 8880, .max_chars = SERCE_MAX_CHARS};
-    enum { O_HOST = 256, O_PORT, O_MAX, O_SEED, O_PTEMP, O_RTEMP, O_STEADY, O_WORD_GAP, O_REPO, O_DIR, O_NO_ASR, O_FORCE, O_CORS, O_FAST };
+    enum { O_HOST = 256, O_PORT, O_MAX, O_SEED, O_PTEMP, O_RTEMP, O_STEADY, O_WORD_GAP, O_REPO, O_DIR, O_NO_ASR, O_FORCE, O_CORS, O_FAST, O_QUANT };
     static const struct option longs[] = {
         {"model", 1, 0, 'm'}, {"voices", 1, 0, 'd'},     {"voice", 1, 0, 'v'},   {"file", 1, 0, 'f'}, {"asr", 1, 0, 'a'},
         {"out", 1, 0, 'o'},   {"format", 1, 0, 'F'},     {"speed", 1, 0, 's'},   {"host", 1, 0, O_HOST},
         {"port", 1, 0, O_PORT}, {"max-chars", 1, 0, O_MAX}, {"seed", 1, 0, O_SEED}, {"help", 0, 0, 'h'},
         {"pitch-temp", 1, 0, O_PTEMP}, {"rhythm-temp", 1, 0, O_RTEMP}, {"steady-switches", 0, 0, O_STEADY},
         {"word-gap-ms", 1, 0, O_WORD_GAP}, {"repo", 1, 0, O_REPO}, {"dir", 1, 0, O_DIR},
-        {"no-asr", 0, 0, O_NO_ASR}, {"force", 0, 0, O_FORCE}, {"cors", 1, 0, O_CORS}, {"fast", 0, 0, O_FAST}, {0, 0, 0, 0}};
+        {"no-asr", 0, 0, O_NO_ASR}, {"force", 0, 0, O_FORCE}, {"cors", 1, 0, O_CORS}, {"fast", 0, 0, O_FAST}, {"quant", 0, 0, O_QUANT}, {0, 0, 0, 0}};
     char *end;
     long num;
     for (int c; (c = getopt_long(argc - 1, argv + 1, "m:d:v:f:o:F:s:ha:", longs, NULL)) != -1;) {
@@ -284,11 +285,13 @@ int main(int argc, char **argv) {
         case O_NO_ASR: o.no_asr = 1; break;
         case O_FORCE: o.force = 1; break;
         case O_FAST: o.fast = 1; break;
+        case O_QUANT: o.quant = 1; break;
         case 'h': return fputs(USAGE, stdout), 0;
         default: return fputs(USAGE, stderr), 2;
         }
     }
     if (o.fast && o.model) return fprintf(stderr, "give --fast or -m FILE, not both\n"), 2;
+    if (o.quant) setenv("SERCE_QUANT", "1", 1);
     int first_arg = optind + 1;
     if (strcmp(cmd, "say") && strcmp(cmd, "transcribe") && first_arg < argc) return fprintf(stderr, "%s takes no arguments\n", cmd), 2;
 
